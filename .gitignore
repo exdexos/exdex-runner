@@ -24,3 +24,6 @@ src/
 *.swo
 .vscode/
 .idea/
+
+# Local documentation (kept local only)
+docs/
