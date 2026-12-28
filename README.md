@@ -12,14 +12,7 @@ ExdexOS's native PySide6 (Qt 6) Windows `.exe` / `.msi` launcher, installer dete
 ## Install on Arch Linux / ExdexOS via `PKGBUILD`
 
 ```bash
-cd packages/exdex-runner
 makepkg -sic
-```
-
-Or from the repository root:
-
-```bash
-./scripts/build-pkg.sh exdex-runner --install
 ```
 
 After installation, optionally register user-level double-click defaults for your existing user profile:
@@ -28,9 +21,16 @@ After installation, optionally register user-level double-click defaults for you
 exdex-run --register-mime
 ```
 
-## Run Tests Locally
+## Local Development & Tests
 
 ```bash
-cd packages/exdex-runner
+# Set up a local virtual environment (optional if system python-pefile/pyside6/pytest are installed)
+python -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+
+# Run the test suite (offscreen Qt)
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -v
+
+# Or run directly with system Python/pytest on Arch Linux
+QT_QPA_PLATFORM=offscreen pytest -v
 ```

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Automated Tests (Arch Linux)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            python \
+            python-pytest \
+            python-pefile \
+            pyside6 \
+            desktop-file-utils \
+            git \
+            sudo
+
+      - name: Validate desktop entries and packaging scripts
+        run: |
+          desktop-file-validate data/exdex-runner.desktop data/exdex-manager.desktop
+          bash -n PKGBUILD exdex-runner.install
+
+      - name: Run pytest suite as non-root user
+        run: |
+          useradd -m tester
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sudo -u tester env \
+            HOME=/home/tester \
+            QT_QPA_PLATFORM=offscreen \
+            PYTHONPATH="$GITHUB_WORKSPACE" \
+            pytest -o cache_dir=/tmp/pytest-cache -v
