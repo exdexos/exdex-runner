@@ -2,9 +2,9 @@
 pkgname=exdex-runner
 pkgver=1.0.0
 pkgrel=3
-pkgdesc="ExdexOS seamless Windows .exe/.msi launcher, installer detector, and Wine/Proton manager (EN/TR)"
+pkgdesc="ExdexOS seamless Windows .exe/.msi launcher, installer detector, and Wine/Proton manager"
 arch=('any')
-url="https://github.com/exdexos/ExdexOS"
+url="https://github.com/exdexos/exdex-runner"
 license=('MIT')
 depends=(
   'python'
