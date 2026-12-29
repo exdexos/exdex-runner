@@ -39,3 +39,7 @@
   desktop-file-validate data/exdex-runner.desktop data/exdex-manager.desktop
   bash -n PKGBUILD exdex-runner.install
   ```
+
+## Before Doing Anything!
+
+Investigate `docs/project-structure.md` and `docs/architecture.md` to get a grasp of the project.
