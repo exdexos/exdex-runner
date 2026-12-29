@@ -323,7 +323,7 @@ def test_post_install_auto_safe_scans_installed_target_not_installer(monkeypatch
 
     paths = _env_paths(monkeypatch, tmp_path)
     reg = AppRegistry(paths)
-    reg.save_settings(GlobalSettings(auto_install_deps="safe"))
+    reg.save_settings(GlobalSettings(auto_install_deps="safe", install_profile_deps=False))
 
     setup = tmp_path / "GameSetup.exe"
     setup.write_bytes(_build_minimal_pe(overlay=b"Inno Setup Setup Data"))
@@ -425,3 +425,87 @@ def test_registered_exe_replaced_by_dll(monkeypatch, tmp_path, capsys):
     launch.assert_not_called()
     assert "geçerli" in capsys.readouterr().err
     assert main_run(["--inspect", str(path)]) == 1
+
+
+def test_execute_install_flow_provisions_bottles_profile_defaults_and_cli_flag(monkeypatch, capsys, tmp_path: Path):
+    from dataclasses import replace as _dc_replace
+    from exdex_runner.deps import DependencyInstallResult
+
+    paths = _env_paths(monkeypatch, tmp_path)
+    reg = AppRegistry(paths)
+    reg.save_settings(GlobalSettings(auto_install_deps="ask", install_profile_deps=True))
+
+    calls: list[tuple[str, list[str]]] = []
+
+    def fake_install_deps(deps, entry, paths, capabilities, prefer_bundled=True, **kw):
+        ids = [d.spec_id for d in deps]
+        calls.append((entry.profile, ids))
+        updated = _dc_replace(entry, installed_deps=[*entry.installed_deps, *ids])
+        return updated, [DependencyInstallResult(spec_id, True, "winetricks", 0) for spec_id in ids]
+
+    monkeypatch.setattr("exdex_runner.cli.install_dependencies", fake_install_deps)
+    monkeypatch.setattr("exdex_runner.menu_sync.refresh_desktop_caches", lambda *a, **kw: None)
+
+    caps = SystemCapabilities(
+        wine="/usr/bin/wine",
+        umu_run="/usr/bin/umu-run",
+        proton_paths=["/opt/GE-Proton10"],
+        winetricks="/usr/bin/winetricks",
+    )
+
+    # 1. Gaming portable app provisions Bottles gaming profile defaults
+    game_exe = tmp_path / "SpaceGame.exe"
+    game_exe.write_bytes(_build_minimal_pe())
+    insp_app = InspectionResult(
+        is_valid_windows_binary=True,
+        file_type="pe_exe",
+        classification="application",
+        app_name="SpaceGame",
+        architecture="x64",
+    )
+    dec_gaming = PromptDecision(action="install", app_name="SpaceGame", profile="gaming", add_to_menu=False)
+    entry_g = execute_install_flow(game_exe, dec_gaming, insp_app, paths, reg, caps)
+    assert calls[-1] == (
+        "gaming",
+        ["d3dx9", "msls31", "arial", "times", "courier", "d3dcompiler_43", "d3dcompiler_47"],
+    )
+    assert "msls31" in entry_g.installed_deps
+
+    # 2. Desktop portable app provisions Bottles application profile fonts
+    desk_exe = tmp_path / "Notes.exe"
+    desk_exe.write_bytes(_build_minimal_pe())
+    dec_desk = PromptDecision(action="install", app_name="Notes", profile="desktop", add_to_menu=False)
+    entry_d = execute_install_flow(desk_exe, dec_desk, insp_app, paths, reg, caps)
+    assert calls[-1] == ("desktop", ["arial", "times", "courier"])
+    assert "courier" in entry_d.installed_deps
+
+    # 3. Custom profile provisions nothing automatically
+    before_len = len(calls)
+    dec_custom = PromptDecision(action="install", app_name="CustomApp", profile="custom", add_to_menu=False)
+    execute_install_flow(desk_exe, dec_custom, insp_app, paths, reg, caps)
+    assert len(calls) == before_len
+
+    # 4. CLI --install-deps <app-id> --profile-defaults installs missing defaults for an existing app
+    reg.upsert_app(
+        AppEntry(
+            id="bare-game",
+            name="BareGame",
+            source_path=str(game_exe),
+            prefix_path=str(paths.prefixes_dir / "bare-game"),
+            profile="gaming",
+            runner="wine",
+        )
+    )
+    monkeypatch.setattr("exdex_runner.cli.detect_capabilities", lambda: caps)
+    rc = main_run(["--install-deps", "bare-game", "--profile-defaults"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["installed"] == [
+        "d3dx9",
+        "msls31",
+        "arial",
+        "times",
+        "courier",
+        "d3dcompiler_43",
+        "d3dcompiler_47",
+    ]

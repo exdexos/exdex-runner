@@ -21,12 +21,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from exdex_runner.deps import PROFILE_DEFAULT_DEPS
 from exdex_runner.gui.runtime_widgets import (
     populate_unified_runtime_combo,
     read_unified_runtime_selection,
 )
 from exdex_runner.gui.settings_dialog import SettingsDialog
-from exdex_runner.i18n import t
+from exdex_runner.i18n import t, translate_profile
 from exdex_runner.models import (
     AppEntry,
     GlobalSettings,
@@ -53,6 +54,7 @@ class PromptDecision:
     wine_binary: str | None = None
     proton_path: str | None = None
     install_detected_deps: bool = False
+    install_profile_deps: bool | None = None
 
 
 class PromptDialog(QDialog):
@@ -118,6 +120,7 @@ class PromptDialog(QDialog):
             self.target_prefix_combo.addItem(
                 t("prompt.existing_prefix", name=app.name, id=app.id), app.id
             )
+        self.target_prefix_combo.currentIndexChanged.connect(self._sync_profile_deps_checkbox)
         form.addRow(t("prompt.target_prefix"), self.target_prefix_combo)
 
         self.profile_combo = QComboBox(self)
@@ -170,6 +173,18 @@ class PromptDialog(QDialog):
             and bool(capabilities.winetricks)
         )
         root.addWidget(self.install_deps_check)
+
+        self.install_profile_deps_check = QCheckBox("", self)
+        self.install_profile_deps_check.setChecked(
+            settings.install_profile_deps
+            and settings.auto_install_deps != "off"
+            and bool(capabilities.winetricks)
+        )
+        if not capabilities.winetricks:
+            self.install_profile_deps_check.setEnabled(False)
+            self.install_profile_deps_check.setToolTip(t("deps.warn_no_winetricks"))
+        root.addWidget(self.install_profile_deps_check)
+        self._sync_profile_deps_checkbox()
 
         # Action buttons
         btn_row = QHBoxLayout()
@@ -226,10 +241,29 @@ class PromptDialog(QDialog):
             current_proton_path=sample.proton_path,
         )
 
+    def _sync_profile_deps_checkbox(self) -> None:
+        if not hasattr(self, "install_profile_deps_check"):
+            return
+        profile = self.profile_combo.currentData() or "desktop"
+        defaults = PROFILE_DEFAULT_DEPS.get(profile, ())
+        is_new_prefix = self.target_prefix_combo.currentData() is None
+        show = bool(defaults) and is_new_prefix and self._settings.auto_install_deps != "off"
+        self.install_profile_deps_check.setVisible(show)
+        if defaults:
+            preview = ", ".join(defaults[:4]) + ("..." if len(defaults) > 4 else "")
+            self.install_profile_deps_check.setText(
+                t(
+                    "prompt.install_profile_deps",
+                    profile=translate_profile(profile),
+                    deps=preview,
+                )
+            )
+
     def _on_profile_changed(self) -> None:
         # Clear stale custom overrides if user explicitly switches profile after Configure...
         self._custom_entry = None
         self._sync_runtime_combo_for_profile(self.profile_combo.currentData() or "desktop")
+        self._sync_profile_deps_checkbox()
 
     def _on_runtime_changed(self) -> None:
         if self._custom_entry is not None:
@@ -306,5 +340,12 @@ class PromptDialog(QDialog):
             runner=runner,
             wine_binary=wine_bin,
             proton_path=proton_path,
-            install_detected_deps=self.install_deps_check.isVisible() and self.install_deps_check.isChecked(),
+            install_detected_deps=(
+                not self.install_deps_check.isHidden() and self.install_deps_check.isChecked()
+            ),
+            install_profile_deps=(
+                not self.install_profile_deps_check.isHidden()
+                and self.install_profile_deps_check.isEnabled()
+                and self.install_profile_deps_check.isChecked()
+            ),
         )

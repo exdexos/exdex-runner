@@ -379,7 +379,7 @@ def build_launch_spec(
                 "Resource limits requested, but systemd user scope (systemd-run) is not available."
             )
 
-    # Apply performance wrappers outer-to-inner: gamescope -> gamemoderun -> mangohud -> core_cmd
+    # Apply performance wrappers outer-to-inner: gamescope -> game-performance -> gamemoderun -> mangohud -> core_cmd
     argv = list(core_cmd)
     if entry.mangohud:
         if capabilities.mangohud:
@@ -391,6 +391,13 @@ def build_launch_spec(
             argv = [capabilities.gamemode, *argv]
         else:
             warnings.append("GameMode enabled but gamemoderun binary not found; skipped.")
+    if entry.game_performance:
+        if capabilities.game_performance:
+            argv = [capabilities.game_performance, *argv]
+        else:
+            warnings.append(
+                "CachyOS game-performance enabled but game-performance binary not found; skipped."
+            )
     if entry.gamescope:
         if capabilities.gamescope:
             argv = [capabilities.gamescope, *effective_gamescope_args, "--", *argv]

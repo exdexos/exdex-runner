@@ -412,6 +412,7 @@ def detect_capabilities(
         wine=wine_bin,
         umu_run=shutil.which("umu-run"),
         gamemode=shutil.which("gamemoderun"),
+        game_performance=shutil.which("game-performance"),
         gamescope=shutil.which("gamescope"),
         mangohud=shutil.which("mangohud"),
         bwrap=shutil.which("bwrap"),

@@ -53,7 +53,9 @@ def test_app_entry_and_settings_roundtrip():
     assert legacy_entry.installed_deps == []
     legacy_settings = GlobalSettings.from_dict({"language": "en"})
     assert legacy_settings.auto_install_deps == "ask"
+    assert legacy_settings.install_profile_deps is True
     assert legacy_settings.prefer_bundled_redists is True
+    assert GlobalSettings.from_dict({"install_profile_deps": False}).install_profile_deps is False
 
 
 def test_apply_gaming_profile_with_and_without_umu():
@@ -196,3 +198,52 @@ def test_gaming_settings_defaults_and_profile_discrete_gpu():
 
     desk_on = apply_profile(legacy_entry, "desktop", hybrid_caps, settings=GlobalSettings(default_use_discrete_gpu=True))
     assert desk_on.use_discrete_gpu is True
+
+
+def test_cachyos_game_performance_defaults_roundtrip_and_profile_priority():
+    legacy_entry = AppEntry.from_dict(
+        {"id": "gp-1", "name": "Game", "source_path": "/tmp/g.exe", "prefix_path": "/tmp/p"}
+    )
+    assert legacy_entry.game_performance is False
+
+    roundtrip = AppEntry.from_dict(
+        AppEntry(
+            id="gp-2",
+            name="Game2",
+            source_path="/tmp/g.exe",
+            prefix_path="/tmp/p",
+            game_performance=True,
+        ).to_dict()
+    )
+    assert roundtrip.game_performance is True
+
+    # When CachyOS game-performance is installed, gaming & low_spec prefer it over Feral gamemode
+    cachy_both_caps = SystemCapabilities(
+        wine="/usr/bin/wine",
+        umu_run="/usr/bin/umu-run",
+        gamemode="/usr/bin/gamemoderun",
+        game_performance="/usr/bin/game-performance",
+        ntsync_available=True,
+    )
+    gaming = apply_profile(legacy_entry, "gaming", cachy_both_caps)
+    assert gaming.game_performance is True
+    assert gaming.gamemode is False
+
+    low_spec = apply_profile(legacy_entry, "low_spec", cachy_both_caps)
+    assert low_spec.game_performance is True
+    assert low_spec.gamemode is False
+
+    desktop = apply_profile(legacy_entry, "desktop", cachy_both_caps)
+    assert desktop.game_performance is False
+    assert desktop.gamemode is False
+
+    # CachyOS system with only game-performance (no gamemode)
+    cachy_only_caps = SystemCapabilities(
+        wine="/usr/bin/wine",
+        umu_run="/usr/bin/umu-run",
+        gamemode=None,
+        game_performance="/usr/bin/game-performance",
+    )
+    gaming_only = apply_profile(legacy_entry, "gaming", cachy_only_caps)
+    assert gaming_only.game_performance is True
+    assert gaming_only.gamemode is False

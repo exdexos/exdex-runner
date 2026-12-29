@@ -84,6 +84,7 @@ def test_settings_dialog_locks_arch_and_preserves_overrides(qapp):
     dlg = SettingsDialog(entry, caps, is_existing_prefix=True)
     assert dlg.arch_combo.isEnabled() is False
     assert dlg.gamemode_check.isEnabled() is False
+    assert dlg.game_performance_check.isEnabled() is False
     assert dlg.gamescope_check.isEnabled() is False
     assert dlg.mangohud_check.isEnabled() is False
 
@@ -539,3 +540,199 @@ def test_flatseal_sandbox_widget_and_dialogs(qapp, tmp_path: Path):
     assert prefs.updated_settings().default_sandbox_profile == "maximum"
     assert prefs.updated_settings().default_sandbox_enabled is True
     prefs.close()
+
+
+def test_cachyos_game_performance_settings_and_manager_status(qapp, tmp_path: Path):
+    caps_cachy = SystemCapabilities(
+        wine="/usr/bin/wine",
+        umu_run="/usr/bin/umu-run",
+        game_performance="/usr/bin/game-performance",
+    )
+    entry = AppEntry(
+        id="gp-ui-1",
+        name="CachyGame",
+        source_path="/tmp/g.exe",
+        prefix_path="/tmp/pfx/gp-ui-1",
+        profile="gaming",
+        runner="umu",
+        game_performance=True,
+    )
+    dlg = SettingsDialog(entry, caps_cachy, is_existing_prefix=True)
+    assert dlg.game_performance_check.isEnabled() is True
+    assert dlg.game_performance_check.isChecked() is True
+    assert dlg.updated_entry().game_performance is True
+
+    # Toggling game-performance flips profile to custom and persists False
+    dlg.game_performance_check.setChecked(False)
+    assert dlg.profile_combo.currentData() == "custom"
+    assert dlg.updated_entry().game_performance is False
+    dlg.close()
+
+    # ManagerWindow shows game-performance in status bar only when detected
+    paths = ExdexPaths.from_env(
+        {
+            "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+            "XDG_DATA_HOME": str(tmp_path / "data"),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        }
+    )
+    win_cachy = ManagerWindow(paths, AppRegistry(paths), caps_cachy)
+    assert "game-performance:" in win_cachy.statusBar().currentMessage()
+    win_cachy.close()
+
+    win_plain = ManagerWindow(paths, AppRegistry(paths), SystemCapabilities(wine="/usr/bin/wine"))
+    assert "game-performance:" not in win_plain.statusBar().currentMessage()
+    win_plain.close()
+
+
+def test_bottles_style_dependencies_dialog_catalog_search_select_all_and_single_install(qapp, tmp_path: Path):
+    from exdex_runner.deps import DEPENDENCY_CATALOG, DetectedDependency
+    from exdex_runner.gui.deps_dialog import DependenciesDialog
+    from exdex_runner.i18n import set_language
+
+    paths = ExdexPaths.from_env(
+        {
+            "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+            "XDG_DATA_HOME": str(tmp_path / "data"),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        }
+    )
+    reg = AppRegistry(paths)
+    entry = AppEntry(
+        id="g-bottles",
+        name="BottlesDemo",
+        source_path="/tmp/g.exe",
+        prefix_path=str(paths.prefixes_dir / "g-bottles"),
+        installed_deps=["allfonts"],
+    )
+    caps = SystemCapabilities(
+        wine="/usr/bin/wine",
+        winetricks="/usr/bin/winetricks",
+        cabextract="/usr/bin/cabextract",
+    )
+
+    set_language("tr")
+    try:
+        # Even with empty detected_deps, the full Bottles-style catalog is rendered
+        dlg = DependenciesDialog(entry, [], paths, reg, caps, GlobalSettings(language="tr"))
+        assert dlg.header_label.text() == "Bağımlılıklar"
+        assert "uyumluluğunu artıran" in dlg.intro_label.text()
+        assert "üçüncü şahıslar" in dlg.license_label.text()
+        assert len(dlg.visible_row_ids()) == len(DEPENDENCY_CATALOG)
+
+        # Already-installed item has disabled checkbox
+        allfonts_row = next(r for r in dlg._rows if r.dep.spec_id == "allfonts")
+        assert allfonts_row.is_installed is True
+        assert allfonts_row.checkbox.isEnabled() is False
+
+        # Search filtering narrows visible rows
+        dlg.search_toggle_btn.setChecked(True)
+        assert dlg.filter_bar.isHidden() is False
+        dlg.search_edit.setText("consolas")
+        assert dlg.visible_row_ids() == ["consolas"]
+
+        # Select All selects visible installable rows and toggles to Clear Selection
+        dlg.select_all_btn.click()
+        assert [d.spec_id for d in dlg.selected_dependencies()] == ["consolas"]
+        dlg.select_all_btn.click()
+        assert dlg.selected_dependencies() == []
+
+        # Category filter shows only matching category
+        dlg.search_edit.clear()
+        fonts_idx = dlg.category_combo.findData("fonts")
+        assert fonts_idx >= 0
+        dlg.category_combo.setCurrentIndex(fonts_idx)
+        visible_rows = [r for r in dlg._rows if not r.isHidden()]
+        assert visible_rows and all(r.dep.category == "fonts" for r in visible_rows)
+
+        # Single-row quick install triggers _start_install for that single dependency
+        started: list[list[str]] = []
+        dlg._start_install = lambda chosen: started.append([d.spec_id for d in chosen])
+        consolas_row = next(r for r in dlg._rows if r.dep.spec_id == "consolas")
+        consolas_row.install_btn.click()
+        assert started == [["consolas"]]
+        dlg.close()
+
+        # Detected + catalog never duplicates spec_ids
+        detected = [
+            DetectedDependency(
+                "vcrun2022",
+                "Visual C++ 2015-2022",
+                "vcrun2022",
+                "safe",
+                "vcredist",
+                "pe_import",
+                "vcruntime140.dll",
+                status="missing",
+            )
+        ]
+        dlg_det = DependenciesDialog(entry, detected, paths, reg, caps, GlobalSettings(language="tr"))
+        vis_ids = dlg_det.visible_row_ids()
+        assert len(vis_ids) == len(set(vis_ids)) == len(DEPENDENCY_CATALOG)
+        assert [d.spec_id for d in dlg_det.selected_dependencies()] == ["vcrun2022"]
+        dlg_det.close()
+    finally:
+        set_language("en")
+
+
+def test_bottles_profile_deps_controls_in_preferences_prompt_and_deps_dialog(qapp, tmp_path: Path):
+    from exdex_runner.gui.deps_dialog import DependenciesDialog
+
+    caps = SystemCapabilities(
+        wine="/usr/bin/wine",
+        umu_run="/usr/bin/umu-run",
+        winetricks="/usr/bin/winetricks",
+        cabextract="/usr/bin/cabextract",
+    )
+
+    # PreferencesDialog round-trips install_profile_deps
+    prefs = PreferencesDialog(GlobalSettings(install_profile_deps=False), caps)
+    assert prefs.profile_deps_check.isChecked() is False
+    assert prefs.updated_settings().install_profile_deps is False
+    prefs.profile_deps_check.setChecked(True)
+    assert prefs.updated_settings().install_profile_deps is True
+    prefs.close()
+
+    # PromptDialog updates profile defaults checkbox when switching Desktop -> Gaming
+    inspection = InspectionResult(
+        is_valid_windows_binary=True,
+        file_type="pe_exe",
+        classification="installer",
+        installer_framework="Inno Setup",
+        app_name="GameInstaller",
+        architecture="x64",
+    )
+    prompt = PromptDialog(inspection, tmp_path / "setup.exe", [], GlobalSettings(), caps)
+    assert prompt.install_profile_deps_check.isHidden() is False
+    assert "arial" in prompt.install_profile_deps_check.text()
+    prompt.profile_combo.setCurrentIndex(1)  # gaming
+    assert "d3dx9" in prompt.install_profile_deps_check.text()
+    prompt._selected_action = "install"
+    assert prompt.decision().install_profile_deps is True
+    prompt.close()
+
+    # DependenciesDialog exposes Install Gaming Profile Defaults action in overflow menu
+    paths = ExdexPaths.from_env(
+        {
+            "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+            "XDG_DATA_HOME": str(tmp_path / "data"),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        }
+    )
+    reg = AppRegistry(paths)
+    entry = AppEntry(
+        id="g-prof",
+        name="GamingApp",
+        source_path="/tmp/g.exe",
+        prefix_path=str(paths.prefixes_dir / "g-prof"),
+        profile="gaming",
+        runner="wine",
+    )
+    dlg = DependenciesDialog(entry, [], paths, reg, caps, GlobalSettings())
+    assert dlg.install_profile_defaults_action.isVisible() is True
+    assert dlg.install_profile_defaults_action.isEnabled() is True
+    started: list[list[str]] = []
+    dlg._start_install = lambda chosen: started.append([d.spec_id for d in chosen])
+    dlg.install_profile_defaults_action.trigger()
+    assert started == [["d3dx9", "msls31", "arial", "times", "courier", "d3dcompiler_43", "d3dcompiler_47"]]
+    dlg.close()

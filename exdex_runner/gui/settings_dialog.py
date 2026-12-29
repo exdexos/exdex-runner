@@ -213,6 +213,13 @@ class SettingsDialog(QDialog):
             self.gamemode_check.setEnabled(False)
             self.gamemode_check.setToolTip(t("settings.tooltip_install_gamemode"))
 
+        self.game_performance_check = QCheckBox(t("settings.game_performance"), tab)
+        if self._caps.game_performance:
+            self.game_performance_check.setToolTip(t("settings.tooltip_game_performance"))
+        else:
+            self.game_performance_check.setEnabled(False)
+            self.game_performance_check.setToolTip(t("settings.tooltip_install_game_performance"))
+
         self.gamescope_check = QCheckBox(t("settings.gamescope"), tab)
         if not self._caps.gamescope:
             self.gamescope_check.setEnabled(False)
@@ -244,6 +251,7 @@ class SettingsDialog(QDialog):
 
         for chk in (
             self.gamemode_check,
+            self.game_performance_check,
             self.gamescope_check,
             self.mangohud_check,
             self.discrete_gpu_check,
@@ -252,6 +260,7 @@ class SettingsDialog(QDialog):
             chk.toggled.connect(self._mark_custom_profile)
 
         form.addRow(self.gamemode_check)
+        form.addRow(self.game_performance_check)
         form.addRow(self.gamescope_check)
         form.addRow(t("settings.gamescope_flags"), self.gamescope_args_edit)
         form.addRow(self.mangohud_check)
@@ -345,6 +354,9 @@ class SettingsDialog(QDialog):
             self.ntsync_check.setChecked(entry.ntsync and self._caps.ntsync_available)
 
             self.gamemode_check.setChecked(entry.gamemode and bool(self._caps.gamemode))
+            self.game_performance_check.setChecked(
+                entry.game_performance and bool(self._caps.game_performance)
+            )
             self.gamescope_check.setChecked(entry.gamescope and bool(self._caps.gamescope))
             self.gamescope_args_edit.setText(shlex.join(entry.gamescope_args))
             self.mangohud_check.setChecked(entry.mangohud and bool(self._caps.mangohud))
@@ -516,6 +528,7 @@ class SettingsDialog(QDialog):
             fsync=self.fsync_check.isChecked(),
             ntsync=self.ntsync_check.isChecked(),
             gamemode=self.gamemode_check.isChecked(),
+            game_performance=self.game_performance_check.isChecked(),
             gamescope=self.gamescope_check.isChecked(),
             gamescope_args=gs_args or ["-f", "-W", "1920", "-H", "1080"],
             mangohud=self.mangohud_check.isChecked(),

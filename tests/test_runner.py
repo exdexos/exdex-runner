@@ -708,3 +708,72 @@ def test_run_prefix_tool_sandboxes_winecfg_and_winetricks_and_fails_closed_in_ma
         run_prefix_tool(entry, "winecfg", caps_no_bwrap)
     with pytest.raises(SandboxEnforcementError):
         run_prefix_tool(entry, "winetricks", caps_no_bwrap)
+
+
+def test_cachyos_game_performance_wrapper_ordering_umu_and_missing_warning(tmp_path: Path):
+    exe = tmp_path / "game.exe"
+    exe.write_bytes(b"MZ")
+    pfx = tmp_path / "pfx"
+
+    # Full wrapper chain: gamescope ... -- game-performance gamemoderun mangohud bwrap ... wine
+    entry_all = AppEntry(
+        id="gp-all",
+        name="Game",
+        source_path=str(exe),
+        prefix_path=str(pfx),
+        runner="wine",
+        gamescope=True,
+        gamescope_args=["-f", "-W", "1920", "-H", "1080"],
+        game_performance=True,
+        gamemode=True,
+        mangohud=True,
+        sandbox_enabled=True,
+    )
+    caps_all = SystemCapabilities(
+        wine="/usr/bin/wine",
+        gamescope="/usr/bin/gamescope",
+        game_performance="/usr/bin/game-performance",
+        gamemode="/usr/bin/gamemoderun",
+        mangohud="/usr/bin/mangohud",
+        bwrap="/usr/bin/bwrap",
+    )
+    spec_all = build_launch_spec(entry_all, exe, caps_all)
+    argv = spec_all.argv
+    assert argv[:7] == ["/usr/bin/gamescope", "-f", "-W", "1920", "-H", "1080", "--"]
+    gp_idx = argv.index("/usr/bin/game-performance")
+    assert argv[gp_idx + 1] != "--"
+    assert gp_idx < argv.index("/usr/bin/gamemoderun") < argv.index("/usr/bin/mangohud") < argv.index("/usr/bin/bwrap")
+
+    # Proton (umu-run) with game-performance wraps outside umu-run
+    entry_umu = AppEntry(
+        id="gp-umu",
+        name="ProtonGame",
+        source_path=str(exe),
+        prefix_path=str(pfx),
+        runner="umu",
+        game_performance=True,
+        sandbox_enabled=False,
+    )
+    caps_umu = SystemCapabilities(
+        wine="/usr/bin/wine",
+        umu_run="/usr/bin/umu-run",
+        game_performance="/usr/bin/game-performance",
+        proton_paths=["/opt/GE-Proton10"],
+    )
+    spec_umu = build_launch_spec(entry_umu, exe, caps_umu)
+    assert spec_umu.argv == ["/usr/bin/game-performance", "/usr/bin/umu-run", str(exe)]
+
+    # Missing game-performance binary -> degrades gracefully with warning
+    caps_missing = SystemCapabilities(wine="/usr/bin/wine", game_performance=None)
+    entry_missing = AppEntry(
+        id="gp-miss",
+        name="MissingGP",
+        source_path=str(exe),
+        prefix_path=str(pfx),
+        runner="wine",
+        game_performance=True,
+        sandbox_enabled=False,
+    )
+    spec_missing = build_launch_spec(entry_missing, exe, caps_missing)
+    assert spec_missing.argv == ["/usr/bin/wine", str(exe)]
+    assert any("game-performance" in w.lower() for w in spec_missing.warnings)

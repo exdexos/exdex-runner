@@ -120,6 +120,7 @@ class SystemCapabilities:
     wine: str | None = None
     umu_run: str | None = None
     gamemode: str | None = None
+    game_performance: str | None = None
     gamescope: str | None = None
     mangohud: str | None = None
     bwrap: str | None = None
@@ -235,6 +236,7 @@ class GlobalSettings:
     default_sandbox_profile: str = "standard"  # "off" | "low" | "standard" | "maximum"
     auto_pin_portable_apps: bool = False
     auto_install_deps: str = "ask"  # "ask" | "safe" | "off"
+    install_profile_deps: bool = True
     prefer_bundled_redists: bool = True
     default_use_discrete_gpu: bool = False
 
@@ -280,6 +282,7 @@ class AppEntry:
     env_vars: dict[str, str] = field(default_factory=dict)
     extra_args: list[str] = field(default_factory=list)
     gamemode: bool = False
+    game_performance: bool = False
     gamescope: bool = False
     gamescope_args: list[str] = field(default_factory=lambda: ["-f", "-W", "1920", "-H", "1080"])
     mangohud: bool = False

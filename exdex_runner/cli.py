@@ -17,6 +17,8 @@ from exdex_runner.deps import (
     analyze_app_log,
     install_dependencies,
     merge_and_resolve_dependencies,
+    profile_default_dependencies,
+    provision_profile_dependencies,
     resolve_dependency_statuses,
     scan_binary_dependencies,
 )
@@ -179,6 +181,12 @@ def execute_install_flow(
         entry = apply_profile(base, decision.profile, capabilities, settings=settings)
         entry = _apply_decision_runtime(entry, decision)
 
+    should_provision_profile = (
+        settings.install_profile_deps
+        if decision.install_profile_deps is None
+        else decision.install_profile_deps
+    )
+
     # Portable / standalone app chosen for "Install to System": copy into prefix drive_c/ExdexApps
     if inspection.classification == "application" and not is_msi:
         if inspection.icon_bytes:
@@ -192,6 +200,14 @@ def execute_install_flow(
         shutil.copy2(file_path, dest_exe)
         entry.source_path = str(dest_exe)
         entry.kind = "portable"
+        if should_provision_profile and settings.auto_install_deps != "off":
+            entry, _ = provision_profile_dependencies(
+                entry=entry,
+                paths=paths,
+                capabilities=capabilities,
+                prefer_bundled=settings.prefer_bundled_redists,
+                installer_fn=install_dependencies,
+            )
         if decision.add_to_menu:
             desktop = create_desktop_entry(
                 entry=entry,
@@ -213,6 +229,16 @@ def execute_install_flow(
     if resolved_entry is None:
         return entry
     entry = resolved_entry
+
+    # Bottles-style profile provisioning before launching the installer (fonts, DirectX, msls31)
+    if should_provision_profile and settings.auto_install_deps != "off":
+        entry, _ = provision_profile_dependencies(
+            entry=entry,
+            paths=paths,
+            capabilities=capabilities,
+            prefer_bundled=settings.prefer_bundled_redists,
+            installer_fn=install_dependencies,
+        )
 
     if inspection.icon_bytes:
         saved_icon = save_icon_png(inspection.icon_bytes, paths.icons_dir / f"{app_id}.png")
@@ -483,6 +509,7 @@ def _run_install_deps(
     registry: AppRegistry,
     capabilities: SystemCapabilities,
     prefer_bundled: bool = True,
+    profile_defaults: bool = False,
 ) -> int:
     entry = registry.get_app(app_id)
     if entry is None:
@@ -490,7 +517,16 @@ def _run_install_deps(
         return 1
 
     to_install: list[DetectedDependency] = []
-    if verbs_arg:
+    if profile_defaults:
+        effective_runner = "wine" if (entry.runner == "umu" and not capabilities.umu_run) else entry.runner
+        defaults = profile_default_dependencies(
+            entry.profile,
+            entry,
+            effective_runner,
+            state_dir=paths.app_state_dir(entry.id),
+        )
+        to_install = [d for d in defaults if d.status == "missing"]
+    elif verbs_arg:
         for raw in verbs_arg.split(","):
             verb = raw.strip().lower()
             if not verb:
@@ -598,6 +634,11 @@ def _build_run_parser() -> argparse.ArgumentParser:
         help="Install all missing safe dependencies when used with --install-deps",
     )
     parser.add_argument(
+        "--profile-defaults",
+        action="store_true",
+        help="Install Bottles-style default profile dependencies when used with --install-deps",
+    )
+    parser.add_argument(
         "--register-mime",
         action="store_true",
         help="Install user-level .desktop MIME associations for .exe and .msi files",
@@ -651,6 +692,7 @@ def main_run(argv: list[str] | None = None) -> int:
             registry=registry,
             capabilities=capabilities,
             prefer_bundled=settings.prefer_bundled_redists,
+            profile_defaults=bool(args.profile_defaults),
         )
 
     # Direct fast-launch by --app-id (used by KDE .desktop search menu shortcuts)

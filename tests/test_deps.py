@@ -10,16 +10,23 @@ from unittest.mock import MagicMock
 import pytest
 
 from exdex_runner.deps import (
+    BUNDLED_INSTALLER_SUCCESS_CODES,
     DEPENDENCY_CATALOG,
+    PROFILE_DEFAULT_DEPS,
     DetectedDependency,
     analyze_app_log,
     analyze_wine_log,
+    build_catalog_dependencies,
     build_winetricks_command,
     discover_bundled_redists,
+    expand_dependency_plan,
+    expand_installed_deps,
     install_dependencies,
     install_dependency,
     match_dll_to_spec,
     merge_and_resolve_dependencies,
+    profile_default_dependencies,
+    provision_profile_dependencies,
     read_prefix_installed_deps,
     resolve_dependency_statuses,
     resolve_proton_wine_binaries,
@@ -421,3 +428,157 @@ def test_bundled_installer_sandboxed_in_standard_and_blocked_in_maximum(monkeypa
     res_fail = install_dependency(dep, entry_max, paths, caps_no_bwrap, prefer_bundled=True)
     assert res_fail.success is False
     assert res_fail.error and "bwrap" in res_fail.error.lower()
+
+
+def test_build_catalog_dependencies_merges_detected_and_resolves_installed(tmp_path: Path):
+    pfx = tmp_path / "pfx"
+    pfx.mkdir()
+    (pfx / "winetricks.log").write_text("allfonts\nconsolas\n", encoding="utf-8")
+
+    # Verify new Bottles-style catalog entries exist with non-empty descriptions
+    for expected_id in (
+        "allfonts",
+        "cjkfonts",
+        "consolas",
+        "comctl32",
+        "d3dcompiler_42",
+        "d3dcompiler_46",
+        "lavfilters",
+        "msxml6",
+        "tahoma",
+        "xinput",
+        "xna40",
+    ):
+        assert expected_id in DEPENDENCY_CATALOG
+        assert DEPENDENCY_CATALOG[expected_id].description.strip()
+
+    entry = AppEntry(
+        id="app-cat",
+        name="App",
+        source_path="/tmp/app.exe",
+        prefix_path=str(pfx),
+        runner="wine",
+        installed_deps=["tahoma"],
+    )
+    detected = [
+        DetectedDependency(
+            "vcrun2022",
+            "Visual C++ 2015-2022",
+            "vcrun2022",
+            "safe",
+            "vcredist",
+            "pe_import",
+            "vcruntime140.dll",
+            status="missing",
+        )
+    ]
+    merged = build_catalog_dependencies(detected, entry, effective_runner="wine")
+    ids = [d.spec_id for d in merged]
+    assert len(ids) == len(set(ids)) == len(DEPENDENCY_CATALOG)
+    assert ids[0] == "vcrun2022"  # detected item kept first
+
+    by_id = {d.spec_id: d for d in merged}
+    assert by_id["vcrun2022"].source == "pe_import"
+    assert by_id["vcrun2022"].status == "missing"
+    assert by_id["allfonts"].source == "catalog"
+    assert by_id["allfonts"].status == "installed"
+    assert by_id["consolas"].status == "installed"
+    assert by_id["tahoma"].status == "installed"
+    assert by_id["comctl32"].source == "catalog"
+    assert by_id["comctl32"].status == "available"
+
+
+def test_bottles_profile_defaults_satisfaction_prerequisites_and_exit_codes(monkeypatch, tmp_path: Path):
+    from exdex_runner.sandbox import apply_sandbox_profile
+
+    assert PROFILE_DEFAULT_DEPS["desktop"] == ("arial", "times", "courier")
+    assert PROFILE_DEFAULT_DEPS["gaming"] == (
+        "d3dx9",
+        "msls31",
+        "arial",
+        "times",
+        "courier",
+        "d3dcompiler_43",
+        "d3dcompiler_47",
+    )
+    assert PROFILE_DEFAULT_DEPS["low_spec"] == ("arial", "times", "courier")
+    assert PROFILE_DEFAULT_DEPS["custom"] == ()
+    for deps_tuple in PROFILE_DEFAULT_DEPS.values():
+        for spec_id in deps_tuple:
+            assert spec_id in DEPENDENCY_CATALOG
+
+    # Transitive satisfaction: corefonts satisfies arial/times/courier; allfonts satisfies corefonts + more
+    assert {"arial", "times", "courier"} <= expand_installed_deps(["corefonts"])
+    assert {"corefonts", "arial", "times", "courier", "tahoma"} <= expand_installed_deps(["allfonts"])
+
+    # Prerequisite expansion: riched30 prepends msls31 when not installed, skips when installed
+    riched = DetectedDependency("riched30", "RichEdit 3.0", "riched30", "safe", "essentials", "catalog", "RichEdit")
+    plan = expand_dependency_plan([riched], installed=[])
+    assert [d.spec_id for d in plan] == ["msls31", "riched30"]
+    plan_with_msls = expand_dependency_plan([riched], installed=["msls31"])
+    assert [d.spec_id for d in plan_with_msls] == ["riched30"]
+
+    # Cycle protection: synthetic cycle in requires must not recurse infinitely
+    monkeypatch.setitem(
+        DEPENDENCY_CATALOG,
+        "_cyc_a",
+        DEPENDENCY_CATALOG["msls31"].__class__(
+            id="_cyc_a", name="A", winetricks_verb="_cyc_a", tier="safe", category="essentials", requires=("_cyc_b",)
+        ),
+    )
+    monkeypatch.setitem(
+        DEPENDENCY_CATALOG,
+        "_cyc_b",
+        DEPENDENCY_CATALOG["msls31"].__class__(
+            id="_cyc_b", name="B", winetricks_verb="_cyc_b", tier="safe", category="essentials", requires=("_cyc_a",)
+        ),
+    )
+    cyc_plan = expand_dependency_plan(
+        [DetectedDependency("_cyc_a", "A", "_cyc_a", "safe", "essentials", "catalog", "A")]
+    )
+    assert [d.spec_id for d in cyc_plan] == ["_cyc_b", "_cyc_a"]
+
+    # Bottles installer success exit codes include 1638 and 3011
+    assert {0, 1638, 1641, 3010, 3011} <= BUNDLED_INSTALLER_SUCCESS_CODES
+
+    # provision_profile_dependencies installs missing gaming defaults, skips satisfied & offline/no-winetricks
+    paths = _paths(tmp_path)
+    pfx = paths.prefixes_dir / "game-1"
+    pfx.mkdir(parents=True)
+    entry = AppEntry(
+        id="game-1",
+        name="Game",
+        source_path="/tmp/game.exe",
+        prefix_path=str(pfx),
+        profile="gaming",
+        runner="wine",
+        installed_deps=["corefonts"],  # already satisfies arial/times/courier
+    )
+    caps = SystemCapabilities(wine="/usr/bin/wine", winetricks="/usr/bin/winetricks")
+
+    captured: list[list[str]] = []
+
+    def fake_installer(deps, entry, **kw):
+        captured.append([d.spec_id for d in deps])
+        return entry, []
+
+    provision_profile_dependencies(entry, paths, caps, installer_fn=fake_installer)
+    assert captured == [["d3dx9", "msls31", "d3dcompiler_43", "d3dcompiler_47"]]
+
+    # Offline (Maximum sandbox) -> skipped cleanly without calling installer
+    captured.clear()
+    offline_entry = AppEntry(
+        id="game-off",
+        name="OfflineGame",
+        source_path="/tmp/game.exe",
+        prefix_path=str(pfx),
+        profile="gaming",
+        runner="wine",
+        sandbox_config=apply_sandbox_profile("maximum").to_dict(),
+    )
+    provision_profile_dependencies(offline_entry, paths, caps, installer_fn=fake_installer)
+    assert captured == []
+
+    # Missing winetricks -> skipped cleanly
+    provision_profile_dependencies(entry, paths, SystemCapabilities(wine="/usr/bin/wine"), installer_fn=fake_installer)
+    assert captured == []

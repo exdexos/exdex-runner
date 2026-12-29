@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -45,8 +45,11 @@ class DependencySpec:
     name: str
     winetricks_verb: str | None
     tier: str  # "safe" | "heavy" | "advisory"
-    category: str  # "vcredist" | "directx" | "dotnet" | "media" | "fonts" | "audio" | "physics" | "graphics_toggle"
+    category: str  # "essentials" | "vcredist" | "directx" | "dotnet" | "media" | "fonts" | "audio" | "physics" | "graphics_toggle"
+    description: str = ""
     provides_dlls: tuple[str, ...] = ()
+    requires: tuple[str, ...] = ()
+    satisfies: tuple[str, ...] = ()
     proton_builtin: bool = False
     win32_only: bool = False
     recommended_toggle: str | None = None  # "dxvk" | "vkd3d" | None
@@ -91,6 +94,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="vcrun2022",
         tier="safe",
         category="vcredist",
+        description="Visual C++ 2015-2022 runtime libraries",
         provides_dlls=(
             "vcruntime140.dll",
             "vcruntime140_1.dll",
@@ -107,6 +111,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="vcrun2013",
         tier="safe",
         category="vcredist",
+        description="Visual C++ 2013 runtime libraries",
         provides_dlls=("msvcr120.dll", "msvcp120.dll", "mfc120u.dll", "vcomp120.dll"),
     ),
     "vcrun2012": DependencySpec(
@@ -115,6 +120,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="vcrun2012",
         tier="safe",
         category="vcredist",
+        description="Visual C++ 2012 runtime libraries",
         provides_dlls=("msvcr110.dll", "msvcp110.dll", "mfc110u.dll", "vcomp110.dll"),
     ),
     "vcrun2010": DependencySpec(
@@ -123,6 +129,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="vcrun2010",
         tier="safe",
         category="vcredist",
+        description="Visual C++ 2010 runtime libraries",
         provides_dlls=("msvcr100.dll", "msvcp100.dll", "mfc100u.dll", "vcomp100.dll"),
     ),
     "vcrun2008": DependencySpec(
@@ -131,6 +138,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="vcrun2008",
         tier="safe",
         category="vcredist",
+        description="Visual C++ 2008 runtime libraries",
         provides_dlls=("msvcr90.dll", "msvcp90.dll"),
     ),
     "vcrun2005": DependencySpec(
@@ -139,6 +147,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="vcrun2005",
         tier="safe",
         category="vcredist",
+        description="Visual C++ 2005 runtime libraries",
         provides_dlls=("msvcr80.dll", "msvcp80.dll"),
     ),
     "d3dx9": DependencySpec(
@@ -147,6 +156,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="d3dx9",
         tier="safe",
         category="directx",
+        description="Microsoft DirectX 9 runtime libraries",
         provides_dlls=("d3dx9_43.dll",),
     ),
     "d3dx10": DependencySpec(
@@ -155,7 +165,16 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="d3dx10",
         tier="safe",
         category="directx",
+        description="Microsoft DirectX 10 runtime libraries",
         provides_dlls=("d3dx10_43.dll",),
+    ),
+    "d3dx11_42": DependencySpec(
+        id="d3dx11_42",
+        name="DirectX 11 (D3DX11 42)",
+        winetricks_verb="d3dx11_42",
+        tier="safe",
+        category="directx",
+        description="Microsoft d3dx11_42.dll from DirectX 11",
     ),
     "d3dx11_43": DependencySpec(
         id="d3dx11_43",
@@ -163,7 +182,16 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="d3dx11_43",
         tier="safe",
         category="directx",
+        description="Microsoft d3dx11_43.dll from DirectX 11",
         provides_dlls=("d3dx11_43.dll",),
+    ),
+    "d3dcompiler_42": DependencySpec(
+        id="d3dcompiler_42",
+        name="DirectX Shader Compiler 42",
+        winetricks_verb="d3dcompiler_42",
+        tier="safe",
+        category="directx",
+        description="Microsoft d3dcompiler_42.dll shader compiler",
     ),
     "d3dcompiler_43": DependencySpec(
         id="d3dcompiler_43",
@@ -171,7 +199,16 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="d3dcompiler_43",
         tier="safe",
         category="directx",
+        description="Microsoft d3dcompiler_43.dll shader compiler",
         provides_dlls=("d3dcompiler_43.dll",),
+    ),
+    "d3dcompiler_46": DependencySpec(
+        id="d3dcompiler_46",
+        name="DirectX Shader Compiler 46",
+        winetricks_verb="d3dcompiler_46",
+        tier="safe",
+        category="directx",
+        description="Microsoft d3dcompiler_46.dll shader compiler",
     ),
     "d3dcompiler_47": DependencySpec(
         id="d3dcompiler_47",
@@ -179,7 +216,24 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="d3dcompiler_47",
         tier="safe",
         category="directx",
+        description="Microsoft d3dcompiler_47.dll shader compiler",
         provides_dlls=("d3dcompiler_47.dll",),
+    ),
+    "directplay": DependencySpec(
+        id="directplay",
+        name="DirectPlay",
+        winetricks_verb="directplay",
+        tier="safe",
+        category="directx",
+        description="Microsoft DirectPlay networking runtime",
+    ),
+    "xna40": DependencySpec(
+        id="xna40",
+        name="XNA Framework 4.0",
+        winetricks_verb="xna40",
+        tier="heavy",
+        category="directx",
+        description="Microsoft XNA Framework 4.0 Redistributable",
     ),
     "xact": DependencySpec(
         id="xact",
@@ -187,7 +241,16 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="xact",
         tier="safe",
         category="audio",
+        description="Microsoft XACT and XAudio sound libraries",
         provides_dlls=("xaudio2_7.dll", "x3daudio1_7.dll", "xapofx1_5.dll"),
+    ),
+    "faudio": DependencySpec(
+        id="faudio",
+        name="FAudio",
+        winetricks_verb="faudio",
+        tier="safe",
+        category="audio",
+        description="FAudio XAudio2 reimplementation",
     ),
     "openal": DependencySpec(
         id="openal",
@@ -195,6 +258,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="openal",
         tier="safe",
         category="audio",
+        description="Creative OpenAL 3D audio runtime",
         provides_dlls=("openal32.dll",),
     ),
     "physx": DependencySpec(
@@ -203,7 +267,75 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="physx",
         tier="safe",
         category="physics",
+        description="NVIDIA PhysX physics simulation runtime",
         provides_dlls=("physxloader.dll",),
+    ),
+    "allfonts": DependencySpec(
+        id="allfonts",
+        name="All Essential Fonts",
+        winetricks_verb="allfonts",
+        tier="safe",
+        category="fonts",
+        description="All Microsoft and Adobe essential fonts",
+        satisfies=(
+            "corefonts",
+            "arial",
+            "times",
+            "courier",
+            "andale",
+            "comicsans",
+            "tahoma",
+            "trebuchet",
+            "verdana",
+        ),
+    ),
+    "andale": DependencySpec(
+        id="andale",
+        name="Andale Mono Font",
+        winetricks_verb="andale",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Andale Mono font",
+    ),
+    "arial": DependencySpec(
+        id="arial",
+        name="Arial & Arial Black Fonts",
+        winetricks_verb="arial",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Arial and Arial Black fonts",
+    ),
+    "calibri": DependencySpec(
+        id="calibri",
+        name="Calibri Font",
+        winetricks_verb="calibri",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Calibri font",
+    ),
+    "cjkfonts": DependencySpec(
+        id="cjkfonts",
+        name="CJK Fonts",
+        winetricks_verb="cjkfonts",
+        tier="safe",
+        category="fonts",
+        description="All Chinese, Japanese, and Korean fonts",
+    ),
+    "comicsans": DependencySpec(
+        id="comicsans",
+        name="Comic Sans MS Font",
+        winetricks_verb="comicsans",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Comic Sans font",
+    ),
+    "consolas": DependencySpec(
+        id="consolas",
+        name="Consolas Font",
+        winetricks_verb="consolas",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Consolas console font",
     ),
     "corefonts": DependencySpec(
         id="corefonts",
@@ -211,14 +343,172 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="corefonts",
         tier="safe",
         category="fonts",
+        description="Microsoft core web fonts (Arial, Courier, Times)",
+        satisfies=("arial", "times", "courier"),
+    ),
+    "courier": DependencySpec(
+        id="courier",
+        name="Courier New Font",
+        winetricks_verb="courier",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Courier New font",
+    ),
+    "eufonts": DependencySpec(
+        id="eufonts",
+        name="European Fonts",
+        winetricks_verb="eufonts",
+        tier="safe",
+        category="fonts",
+        description="Updated fonts for Eastern European languages",
+    ),
+    "lucida": DependencySpec(
+        id="lucida",
+        name="Lucida Console Font",
+        winetricks_verb="lucida",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Lucida Console font",
+    ),
+    "tahoma": DependencySpec(
+        id="tahoma",
+        name="Tahoma Font",
+        winetricks_verb="tahoma",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Tahoma font",
+    ),
+    "times": DependencySpec(
+        id="times",
+        name="Times New Roman Font",
+        winetricks_verb="times",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Times New Roman font",
+    ),
+    "trebuchet": DependencySpec(
+        id="trebuchet",
+        name="Trebuchet MS Font",
+        winetricks_verb="trebuchet",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Trebuchet MS font",
+    ),
+    "verdana": DependencySpec(
+        id="verdana",
+        name="Verdana Font",
+        winetricks_verb="verdana",
+        tier="safe",
+        category="fonts",
+        description="Microsoft Verdana font",
+    ),
+    "amstream": DependencySpec(
+        id="amstream",
+        name="DirectShow amstream.dll",
+        winetricks_verb="amstream",
+        tier="safe",
+        category="essentials",
+        description="Microsoft amstream.dll DirectShow filter",
+    ),
+    "atmlib": DependencySpec(
+        id="atmlib",
+        name="Adobe Type Manager",
+        winetricks_verb="atmlib",
+        tier="safe",
+        category="essentials",
+        description="Adobe Type Manager library",
+    ),
+    "comctl32": DependencySpec(
+        id="comctl32",
+        name="Common Controls Library",
+        winetricks_verb="comctl32",
+        tier="safe",
+        category="essentials",
+        description="Microsoft Common Controls Library",
     ),
     "gdiplus": DependencySpec(
         id="gdiplus",
         name="Windows GDI+",
         winetricks_verb="gdiplus",
         tier="safe",
-        category="fonts",
+        category="essentials",
+        description="Microsoft GDI+ graphics library",
         provides_dlls=("gdiplus.dll",),
+    ),
+    "msls31": DependencySpec(
+        id="msls31",
+        name="Microsoft Line Services 3.1",
+        winetricks_verb="msls31",
+        tier="safe",
+        category="essentials",
+        description="Microsoft Line Services text layout library",
+        provides_dlls=("msls31.dll",),
+    ),
+    "msxml3": DependencySpec(
+        id="msxml3",
+        name="MSXML 3.0",
+        winetricks_verb="msxml3",
+        tier="safe",
+        category="essentials",
+        description="Microsoft XML Core Services 3.0",
+    ),
+    "msxml6": DependencySpec(
+        id="msxml6",
+        name="MSXML 6.0",
+        winetricks_verb="msxml6",
+        tier="safe",
+        category="essentials",
+        description="Microsoft XML Core Services 6.0",
+    ),
+    "riched20": DependencySpec(
+        id="riched20",
+        name="RichEdit 2.0",
+        winetricks_verb="riched20",
+        tier="safe",
+        category="essentials",
+        description="Microsoft RichEdit Control 2.0",
+    ),
+    "riched30": DependencySpec(
+        id="riched30",
+        name="RichEdit 3.0",
+        winetricks_verb="riched30",
+        tier="safe",
+        category="essentials",
+        description="Microsoft RichEdit Control 3.0",
+        requires=("msls31",),
+    ),
+    "xinput": DependencySpec(
+        id="xinput",
+        name="Microsoft XInput",
+        winetricks_verb="xinput",
+        tier="safe",
+        category="essentials",
+        description="Microsoft XInput controller runtime",
+    ),
+    "allcodecs": DependencySpec(
+        id="allcodecs",
+        name="All Codecs",
+        winetricks_verb="allcodecs",
+        tier="heavy",
+        category="media",
+        description="Common Windows video and audio codecs",
+    ),
+    "directshow": DependencySpec(
+        id="directshow",
+        name="DirectShow Runtime",
+        winetricks_verb="directshow",
+        tier="safe",
+        category="media",
+        description="DirectShow runtime DLLs (amstream, quartz)",
+        satisfies=("amstream", "quartz"),
+    ),
+    "lavfilters": DependencySpec(
+        id="lavfilters",
+        name="LAV Filters",
+        winetricks_verb="lavfilters",
+        tier="safe",
+        category="media",
+        description="LAV Filters media splitter and decoders",
     ),
     "mf": DependencySpec(
         id="mf",
@@ -226,8 +516,17 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="mf",
         tier="heavy",
         category="media",
+        description="Microsoft Media Foundation video playback",
         provides_dlls=("mfplat.dll", "mfreadwrite.dll", "mf.dll"),
         proton_builtin=True,
+    ),
+    "quartz": DependencySpec(
+        id="quartz",
+        name="DirectShow quartz.dll",
+        winetricks_verb="quartz",
+        tier="safe",
+        category="media",
+        description="Microsoft quartz.dll DirectShow runtime",
     ),
     "webview2": DependencySpec(
         id="webview2",
@@ -235,7 +534,17 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="webview2",
         tier="heavy",
         category="media",
+        description="Microsoft Edge WebView2 embedded browser",
         provides_dlls=("webview2loader.dll",),
+    ),
+    "dotnet40": DependencySpec(
+        id="dotnet40",
+        name=".NET Framework 4.0",
+        winetricks_verb="dotnet40",
+        tier="advisory",
+        category="dotnet",
+        description="Microsoft .NET Framework 4.0",
+        notes_key="deps.note_dotnet_mono",
     ),
     "dotnet48": DependencySpec(
         id="dotnet48",
@@ -243,6 +552,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="dotnet48",
         tier="advisory",
         category="dotnet",
+        description="Microsoft .NET Framework 4.8",
         provides_dlls=("mscoree.dll",),
         notes_key="deps.note_dotnet_mono",
     ),
@@ -252,6 +562,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="dotnet35",
         tier="advisory",
         category="dotnet",
+        description="Microsoft .NET Framework 3.5 (32-bit)",
         win32_only=True,
         notes_key="deps.note_dotnet_mono",
     ),
@@ -261,6 +572,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="dotnetdesktop6",
         tier="heavy",
         category="dotnet",
+        description="Microsoft .NET Desktop Runtime 6.0 LTS",
     ),
     "dotnetdesktop7": DependencySpec(
         id="dotnetdesktop7",
@@ -268,6 +580,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="dotnetdesktop7",
         tier="heavy",
         category="dotnet",
+        description="Microsoft .NET Desktop Runtime 7.0",
     ),
     "dotnetdesktop8": DependencySpec(
         id="dotnetdesktop8",
@@ -275,6 +588,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="dotnetdesktop8",
         tier="heavy",
         category="dotnet",
+        description="Microsoft .NET Desktop Runtime 8.0 LTS",
     ),
     "dotnetdesktop9": DependencySpec(
         id="dotnetdesktop9",
@@ -282,6 +596,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb="dotnetdesktop9",
         tier="heavy",
         category="dotnet",
+        description="Microsoft .NET Desktop Runtime 9.0",
     ),
     "dxvk_hint": DependencySpec(
         id="dxvk_hint",
@@ -289,6 +604,7 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb=None,
         tier="advisory",
         category="graphics_toggle",
+        description="Enable DXVK Vulkan translation for DirectX 9/10/11",
         provides_dlls=("d3d9.dll", "d3d10.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll"),
         proton_builtin=True,
         recommended_toggle="dxvk",
@@ -299,11 +615,86 @@ DEPENDENCY_CATALOG: dict[str, DependencySpec] = {
         winetricks_verb=None,
         tier="advisory",
         category="graphics_toggle",
+        description="Enable VKD3D-Proton Vulkan translation for DirectX 12",
         provides_dlls=("d3d12.dll",),
         proton_builtin=True,
         recommended_toggle="vkd3d",
     ),
 }
+
+BUNDLED_INSTALLER_SUCCESS_CODES: frozenset[int] = frozenset({0, 1638, 1641, 3010, 3011})
+
+# Bottles-aligned default profile dependency recipes (verified winetricks verbs).
+# Wine Mono & Wine Gecko are handled natively by Wine/Proton (and wine-mono/wine-gecko packages).
+PROFILE_DEFAULT_DEPS: dict[str, tuple[str, ...]] = {
+    "desktop": ("arial", "times", "courier"),
+    "gaming": ("d3dx9", "msls31", "arial", "times", "courier", "d3dcompiler_43", "d3dcompiler_47"),
+    "low_spec": ("arial", "times", "courier"),
+    "custom": (),
+}
+
+
+def expand_installed_deps(installed: Iterable[str]) -> set[str]:
+    """Expand installed dependency IDs transitively through ``DependencySpec.satisfies``."""
+    expanded: set[str] = {str(item).strip().lower() for item in installed if item}
+    queue = list(expanded)
+    while queue:
+        current = queue.pop()
+        spec = DEPENDENCY_CATALOG.get(current)
+        if spec is None:
+            continue
+        for sub_id in spec.satisfies:
+            sub_lc = sub_id.lower()
+            if sub_lc not in expanded:
+                expanded.add(sub_lc)
+                queue.append(sub_lc)
+    return expanded
+
+
+def expand_dependency_plan(
+    deps: list[DetectedDependency],
+    installed: Iterable[str] = (),
+) -> list[DetectedDependency]:
+    """Topologically prepend missing ``DependencySpec.requires`` prerequisites with cycle protection."""
+    satisfied = expand_installed_deps(installed)
+    explicit_map: dict[str, DetectedDependency] = {d.spec_id: d for d in deps}
+    ordered: list[DetectedDependency] = []
+    visited: set[str] = set()
+    in_stack: set[str] = set()
+
+    def _visit(spec_id: str, explicit_dep: DetectedDependency | None) -> None:
+        if spec_id in visited or spec_id in in_stack:
+            return
+        in_stack.add(spec_id)
+        spec = DEPENDENCY_CATALOG.get(spec_id)
+        if spec is not None:
+            for req_id in spec.requires:
+                if req_id.lower() in satisfied:
+                    continue
+                _visit(req_id, explicit_map.get(req_id))
+        in_stack.discard(spec_id)
+        visited.add(spec_id)
+        if explicit_dep is not None:
+            ordered.append(explicit_dep)
+        elif spec is not None:
+            ordered.append(
+                DetectedDependency(
+                    spec_id=spec.id,
+                    name=spec.name,
+                    winetricks_verb=spec.winetricks_verb,
+                    tier=spec.tier,
+                    category=spec.category,
+                    source="catalog",
+                    evidence=spec.description or spec.name,
+                    status="missing",
+                    recommended_toggle=spec.recommended_toggle,
+                )
+            )
+
+    for dep in deps:
+        _visit(dep.spec_id, dep)
+    return ordered
+
 
 _EXACT_DLL_MAP: dict[str, str] = {}
 for _spec in DEPENDENCY_CATALOG.values():
@@ -806,7 +1197,7 @@ def resolve_dependency_statuses(
         if entry.prefix_path
         else set()
     )
-    tracked = {d.lower() for d in entry.installed_deps} | prefix_installed
+    tracked = expand_installed_deps({d.lower() for d in entry.installed_deps} | prefix_installed)
 
     resolved: list[DetectedDependency] = []
     for dep in detected:
@@ -858,6 +1249,60 @@ def merge_and_resolve_dependencies(
     tier_order = {"safe": 0, "heavy": 1, "advisory": 2}
     ordered = sorted(merged.values(), key=lambda d: (tier_order.get(d.tier, 9), d.name.lower()))
     return resolve_dependency_statuses(ordered, entry, effective_runner, state_dir=state_dir)
+
+
+def build_catalog_dependencies(
+    detected: list[DetectedDependency],
+    entry: AppEntry,
+    effective_runner: str,
+    state_dir: Path | None = None,
+) -> list[DetectedDependency]:
+    """Return *detected* items followed by all remaining ``DEPENDENCY_CATALOG`` items alphabetically."""
+    prefix_path = Path(entry.prefix_path) if entry.prefix_path else Path("")
+    prefix_installed = (
+        read_prefix_installed_deps(prefix_path, state_dir=state_dir)
+        if entry.prefix_path
+        else set()
+    )
+    tracked = expand_installed_deps({d.lower() for d in entry.installed_deps} | prefix_installed)
+
+    result: list[DetectedDependency] = []
+    seen_ids: set[str] = set()
+    for dep in detected:
+        if dep.spec_id in seen_ids:
+            continue
+        seen_ids.add(dep.spec_id)
+        result.append(dep)
+
+    for spec_id in sorted(DEPENDENCY_CATALOG.keys()):
+        if spec_id in seen_ids:
+            continue
+        spec = DEPENDENCY_CATALOG[spec_id]
+        verb_lc = (spec.winetricks_verb or "").lower()
+        if spec.id.lower() in tracked or (verb_lc and verb_lc in tracked):
+            status = "installed"
+        elif spec.recommended_toggle == "dxvk" and entry.dxvk:
+            status = "installed"
+        elif spec.recommended_toggle == "vkd3d" and entry.vkd3d:
+            status = "installed"
+        elif effective_runner == "umu" and spec.proton_builtin:
+            status = "handled_by_proton"
+        else:
+            status = "available"
+        result.append(
+            DetectedDependency(
+                spec_id=spec.id,
+                name=spec.name,
+                winetricks_verb=spec.winetricks_verb,
+                tier=spec.tier,
+                category=spec.category,
+                source="catalog",
+                evidence=spec.description or spec.name,
+                status=status,
+                recommended_toggle=spec.recommended_toggle,
+            )
+        )
+    return result
 
 
 def resolve_proton_wine_binaries(proton_path: str | Path) -> tuple[str | None, str | None]:
@@ -957,6 +1402,7 @@ def _run_bundled_installer(
         extra_args=silent_args,
         gamescope=False,
         gamemode=False,
+        game_performance=False,
         mangohud=False,
         virtual_desktop=None,
     )
@@ -1135,7 +1581,7 @@ def install_dependency(
                         rc = _run_bundled_installer(
                             bundled, spec, entry, capabilities, log_handle, log_callback=log_callback
                         )
-                        if rc in (0, 3010):
+                        if rc in BUNDLED_INSTALLER_SUCCESS_CODES:
                             _record_prefix_installed_dep(prefix_path, spec.id, state_dir=state_dir)
                             if sandbox_cfg.is_enabled:
                                 harden_prefix_user_dirs(prefix_path)
@@ -1260,10 +1706,17 @@ def install_dependencies(
 ) -> tuple[AppEntry, list[DependencyInstallResult]]:
     """Install *deps* sequentially into *entry*'s prefix and return updated ``AppEntry`` + results."""
     updated = replace(entry, installed_deps=list(entry.installed_deps))
+    prefix_path = Path(entry.prefix_path) if entry.prefix_path else Path("")
+    already_installed = (
+        read_prefix_installed_deps(prefix_path, state_dir=paths.app_state_dir(entry.id))
+        if entry.prefix_path
+        else set()
+    ) | {d.lower() for d in entry.installed_deps}
+    planned = expand_dependency_plan(deps, installed=already_installed)
     results: list[DependencyInstallResult] = []
-    total = len(deps)
+    total = len(planned)
 
-    for idx, dep in enumerate(deps, start=1):
+    for idx, dep in enumerate(planned, start=1):
         if cancel_check and cancel_check():
             results.append(
                 DependencyInstallResult(
@@ -1298,3 +1751,83 @@ def install_dependencies(
                 updated = replace(updated, installed_deps=[*updated.installed_deps, dep.spec_id])
 
     return updated, results
+
+
+def profile_default_dependencies(
+    profile: str,
+    entry: AppEntry,
+    effective_runner: str,
+    state_dir: Path | None = None,
+) -> list[DetectedDependency]:
+    """Return Bottles-style default dependencies for *profile* with resolved statuses."""
+    spec_ids = PROFILE_DEFAULT_DEPS.get(profile, ())
+    if not spec_ids:
+        return []
+
+    raw: list[DetectedDependency] = []
+    for spec_id in spec_ids:
+        spec = DEPENDENCY_CATALOG.get(spec_id)
+        if spec is None:
+            continue
+        raw.append(
+            DetectedDependency(
+                spec_id=spec.id,
+                name=spec.name,
+                winetricks_verb=spec.winetricks_verb,
+                tier=spec.tier,
+                category=spec.category,
+                source="profile_default",
+                evidence=f"Profile preset ({profile})",
+                status="missing",
+                recommended_toggle=spec.recommended_toggle,
+            )
+        )
+    return resolve_dependency_statuses(raw, entry, effective_runner, state_dir=state_dir)
+
+
+def provision_profile_dependencies(
+    entry: AppEntry,
+    paths: ExdexPaths,
+    capabilities: SystemCapabilities,
+    *,
+    prefer_bundled: bool = True,
+    progress_callback: Callable[[int, int, DetectedDependency], None] | None = None,
+    log_callback: Callable[[str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    installer_fn: Callable[..., tuple[AppEntry, list[DependencyInstallResult]]] | None = None,
+) -> tuple[AppEntry, list[DependencyInstallResult]]:
+    """Install missing Bottles-style profile default dependencies for *entry*'s prefix."""
+    if not capabilities.winetricks:
+        return entry, []
+
+    sandbox_cfg = entry.resolved_sandbox_config()
+    if sandbox_cfg.is_enabled and not sandbox_cfg.allow_network:
+        return entry, []
+
+    effective_runner = "wine" if (entry.runner == "umu" and not capabilities.umu_run) else entry.runner
+    if effective_runner == "umu":
+        has_local_proton = bool(entry.proton_path) or bool(capabilities.resolved_proton_runtimes())
+        if not has_local_proton:
+            return entry, []
+
+    defaults = profile_default_dependencies(
+        entry.profile,
+        entry,
+        effective_runner,
+        state_dir=paths.app_state_dir(entry.id),
+    )
+    missing = [d for d in defaults if d.status == "missing"]
+    if not missing:
+        return entry, []
+
+    runner = installer_fn or install_dependencies
+    return runner(
+        deps=missing,
+        entry=entry,
+        paths=paths,
+        capabilities=capabilities,
+        prefer_bundled=prefer_bundled,
+        progress_callback=progress_callback,
+        log_callback=log_callback,
+        cancel_check=cancel_check,
+    )

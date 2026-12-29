@@ -40,9 +40,20 @@ def test_detect_capabilities_handles_missing_tools(monkeypatch, tmp_path: Path):
     assert caps.wine == "/usr/bin/wine"
     assert caps.umu_run is None
     assert caps.gamemode is None
+    assert caps.game_performance is None
     assert caps.gamescope is None
     assert caps.mangohud is None
     assert caps.proton_paths == []
+
+
+def test_detect_capabilities_finds_cachyos_game_performance(monkeypatch, tmp_path: Path):
+    bins = {
+        "wine": "/usr/bin/wine",
+        "game-performance": "/usr/bin/game-performance",
+    }
+    monkeypatch.setattr("shutil.which", lambda name: bins.get(name))
+    caps = detect_capabilities(search_roots=[tmp_path / "nonexistent"], wine_search_roots=[])
+    assert caps.game_performance == "/usr/bin/game-performance"
 
 
 def test_harden_prefix_user_dirs_replaces_symlinks_without_touching_host(tmp_path: Path):
