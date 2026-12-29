@@ -1,7 +1,7 @@
 # Maintainer: ExdexOS Team
 pkgname=exdex-runner
-pkgver=1.0.0
-pkgrel=3
+pkgver=1.1.0
+pkgrel=1
 pkgdesc="ExdexOS seamless Windows .exe/.msi launcher, installer detector, and Wine/Proton manager"
 arch=('any')
 url="https://github.com/exdexos/exdex-runner"

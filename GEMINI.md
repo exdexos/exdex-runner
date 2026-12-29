@@ -1,7 +1,7 @@
 # exdex-runner — Project Guidelines
 
 ## Overview
-**exdex-runner** (`v1.0.0`) is ExdexOS's standalone, native **PySide6 (Qt 6)** Windows `.exe` / `.msi` launcher, installer detector, and Wine/Proton prefix & sandbox manager with first-class **English (`en`)** and **Turkish (`tr`)** localization.
+**exdex-runner** (`v1.1.0`) is ExdexOS's standalone, native **PySide6 (Qt 6)** Windows `.exe` / `.msi` launcher, installer detector, and Wine/Proton prefix & sandbox manager with first-class **English (`en`)** and **Turkish (`tr`)** localization.
 
 ## Tech Stack & Packaging
 - **Language & GUI:** Python >= 3.11, PySide6 (Qt 6), `pefile`, `pytest`
