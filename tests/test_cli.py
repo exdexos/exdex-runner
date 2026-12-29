@@ -266,13 +266,13 @@ def test_execute_install_flow_honors_prompt_decision_runtime(monkeypatch, tmp_pa
     assert entry.wine_arch == "win64"
 
 
-def test_cli_version_outputs_1_2_0(capsys):
+def test_cli_version_outputs_1_3_0(capsys):
     import pytest
 
     with pytest.raises(SystemExit) as exc:
         main_run(["--version"])
     assert exc.value.code == 0
-    assert "1.2.0" in capsys.readouterr().out
+    assert "1.3.0" in capsys.readouterr().out
 
 
 def test_cli_deps_scan_and_install_deps(monkeypatch, capsys, tmp_path: Path):
