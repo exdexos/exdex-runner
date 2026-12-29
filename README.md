@@ -1,4 +1,4 @@
-# exdex-runner (v1.1.0)
+# exdex-runner (v1.2.0)
 
 ExdexOS's native PySide6 (Qt 6) Windows `.exe` / `.msi` launcher, installer detector, and Wine/Proton manager with full **English** and **Turkish** localization.
 
