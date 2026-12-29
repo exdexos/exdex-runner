@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from exdex_runner.i18n import t
 
 SANDBOX_PROFILES: tuple[str, ...] = ("off", "low", "standard", "maximum", "custom")
 USER_DIR_KEYS: tuple[str, ...] = ("Downloads", "Documents", "Pictures", "Music", "Videos")
@@ -19,10 +21,92 @@ _USER_DIR_XDG_MAP: dict[str, str] = {
     "Pictures": "XDG_PICTURES_DIR",
     "Music": "XDG_MUSIC_DIR",
     "Videos": "XDG_VIDEOS_DIR",
+    "Desktop": "XDG_DESKTOP_DIR",
 }
 
 _DISPLAY_SOCKET_PREFIXES: tuple[str, ...] = ("wayland-",)
 _AUDIO_SOCKET_PREFIXES: tuple[str, ...] = ("pipewire-", "pulse")
+
+_ALLOWED_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LANGUAGE",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "TZ",
+        "TERM",
+        "USER",
+        "LOGNAME",
+        "WAYLAND_DISPLAY",
+        "XDG_SESSION_TYPE",
+        "XDG_RUNTIME_DIR",
+        "DRI_PRIME",
+        "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES",
+        "VK_LAYER_PATH",
+        "VK_INSTANCE_LAYERS",
+        "MESA_VK_DEVICE_SELECT",
+        "MESA_LOADER_DRIVER_OVERRIDE",
+        "LIBGL_DRIVERS_PATH",
+        "LIBVA_DRIVER_NAME",
+        "VDPAU_DRIVER",
+        "GBM_BACKEND",
+        "ENABLE_HDR_WSI",
+        "GAMEID",
+        "UMU_RUNTIME_UPDATE",
+        "PROTONPATH",
+        "MANGOHUD",
+        "MANGOHUD_CONFIG",
+        "SDL_VIDEODRIVER",
+        "SDL_AUDIODRIVER",
+        "W_CACHE",
+    }
+)
+
+_ALLOWED_X11_ENV_EXACT: frozenset[str] = frozenset({"DISPLAY", "XAUTHORITY"})
+_ALLOWED_AUDIO_ENV_EXACT: frozenset[str] = frozenset(
+    {"PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"}
+)
+_ALLOWED_ENV_PREFIXES: tuple[str, ...] = (
+    "WINE",
+    "PROTON_",
+    "STEAM_COMPAT_",
+    "__NV_",
+    "__GL",
+    "__VK_",
+    "MESA_",
+    "RADV_",
+    "AMD_",
+    "INTEL_",
+    "DXVK_",
+    "VKD3D_",
+    "GALLIUM_",
+    "NV_",
+)
+
+
+class SandboxEnforcementError(RuntimeError):
+    """Raised when a strict sandbox policy cannot be enforced safely."""
+
+
+def is_strict_sandbox(config: SandboxConfig) -> bool:
+    """Return True when *config* requires fail-closed Maximum lockdown enforcement."""
+    return config.profile == "maximum"
+
+
+def is_safe_prefix_subpath(candidate: Path, prefix_path: Path) -> bool:
+    """Return True if *candidate* resolves strictly inside *prefix_path* (rejecting symlink escapes)."""
+    try:
+        resolved_prefix = prefix_path.resolve(strict=False)
+        resolved_candidate = candidate.resolve(strict=False)
+        resolved_candidate.relative_to(resolved_prefix)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -60,12 +144,14 @@ class SandboxConfig:
     allow_network: bool = True
     allow_gpu: bool = True
     allow_audio: bool = True
+    allow_x11: bool = True
     allow_input_devices: bool = True
     allow_webcam_usb: bool = False
     private_tmp: bool = True
     isolate_namespaces: bool = True
     isolate_ipc: bool = False
     minimal_dev: bool = True
+    limit_resources: bool = False
     bypass_pressure_vessel: bool = False
     shared_user_dirs: list[str] = field(default_factory=list)
     shared_paths: list[SandboxPathShare] = field(default_factory=list)
@@ -82,12 +168,14 @@ class SandboxConfig:
             "allow_network": self.allow_network,
             "allow_gpu": self.allow_gpu,
             "allow_audio": self.allow_audio,
+            "allow_x11": self.allow_x11,
             "allow_input_devices": self.allow_input_devices,
             "allow_webcam_usb": self.allow_webcam_usb,
             "private_tmp": self.private_tmp,
             "isolate_namespaces": self.isolate_namespaces,
             "isolate_ipc": self.isolate_ipc,
             "minimal_dev": self.minimal_dev,
+            "limit_resources": self.limit_resources,
             "bypass_pressure_vessel": self.bypass_pressure_vessel,
             "shared_user_dirs": list(self.shared_user_dirs),
             "shared_paths": [s.to_dict() for s in self.shared_paths],
@@ -120,12 +208,14 @@ class SandboxConfig:
             "allow_network",
             "allow_gpu",
             "allow_audio",
+            "allow_x11",
             "allow_input_devices",
             "allow_webcam_usb",
             "private_tmp",
             "isolate_namespaces",
             "isolate_ipc",
             "minimal_dev",
+            "limit_resources",
             "bypass_pressure_vessel",
         )
         updates: dict[str, Any] = {
@@ -164,12 +254,14 @@ def apply_sandbox_profile(
             allow_network=True,
             allow_gpu=True,
             allow_audio=True,
+            allow_x11=True,
             allow_input_devices=True,
             allow_webcam_usb=True,
             private_tmp=False,
             isolate_namespaces=False,
             isolate_ipc=False,
             minimal_dev=False,
+            limit_resources=False,
             bypass_pressure_vessel=False,
             shared_user_dirs=shared_user_dirs,
             shared_paths=shared_paths,
@@ -183,12 +275,14 @@ def apply_sandbox_profile(
             allow_network=True,
             allow_gpu=True,
             allow_audio=True,
+            allow_x11=True,
             allow_input_devices=True,
             allow_webcam_usb=False,
             private_tmp=False,
             isolate_namespaces=False,
             isolate_ipc=False,
             minimal_dev=False,
+            limit_resources=False,
             bypass_pressure_vessel=False,
             shared_user_dirs=shared_user_dirs,
             shared_paths=shared_paths,
@@ -202,12 +296,14 @@ def apply_sandbox_profile(
             allow_network=False,
             allow_gpu=True,
             allow_audio=True,
+            allow_x11=False,
             allow_input_devices=False,
             allow_webcam_usb=False,
             private_tmp=True,
             isolate_namespaces=True,
             isolate_ipc=True,
             minimal_dev=True,
+            limit_resources=True,
             bypass_pressure_vessel=True,
             shared_user_dirs=shared_user_dirs,
             shared_paths=shared_paths,
@@ -221,12 +317,14 @@ def apply_sandbox_profile(
         allow_network=True,
         allow_gpu=True,
         allow_audio=True,
+        allow_x11=True,
         allow_input_devices=True,
         allow_webcam_usb=False,
         private_tmp=True,
         isolate_namespaces=True,
         isolate_ipc=False,
         minimal_dev=True,
+        limit_resources=False,
         bypass_pressure_vessel=False,
         shared_user_dirs=shared_user_dirs,
         shared_paths=shared_paths,
@@ -241,11 +339,33 @@ def is_subpath(child: Path, parent: Path) -> bool:
         return False
 
 
-def is_unsafe_ro_dir(directory: Path, prefix_path: Path, runtime_dir: Path | None) -> bool:
-    """Return True if ro-binding *directory* would shadow writable mounts or expose $HOME."""
+def is_unsafe_ro_dir(
+    directory: Path,
+    prefix_path: Path,
+    runtime_dir: Path | None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if ro-binding *directory* would shadow writable mounts or expose sensitive user folders."""
+    source = os.environ if env is None else env
     resolved = directory.resolve()
-    home = Path.home().resolve()
-    unsafe_roots = {Path("/").resolve(), Path("/tmp").resolve(), home}
+    home = Path(source.get("HOME") or Path.home()).resolve()
+    unsafe_roots = {
+        Path("/").resolve(),
+        Path("/tmp").resolve(),
+        Path("/var/tmp").resolve(),
+        home,
+        (home / ".config").resolve(),
+        (home / ".local").resolve(),
+        (home / ".local" / "share").resolve(),
+        (home / ".cache").resolve(),
+        (home / ".ssh").resolve(),
+        (home / ".gnupg").resolve(),
+    }
+    for key in (*USER_DIR_KEYS, "Desktop"):
+        try:
+            unsafe_roots.add(resolve_user_dir(key, env=source).resolve())
+        except OSError:
+            pass
     if runtime_dir is not None:
         unsafe_roots.add(runtime_dir.resolve())
     if resolved in unsafe_roots:
@@ -283,8 +403,14 @@ def configure_z_drive(prefix_path: Path, disable_z_drive: bool) -> None:
     """Remove or restore Wine's ``dosdevices/z:`` symlink (Linux root exposure)."""
     drive_c = prefix_path / "drive_c"
     dosdevices = prefix_path / "dosdevices"
+    if drive_c.is_symlink():
+        return
+    if dosdevices.is_symlink():
+        dosdevices.unlink(missing_ok=True)
     if not drive_c.is_dir() and not dosdevices.is_dir():
         return
+    if not is_safe_prefix_subpath(dosdevices, prefix_path):
+        raise SandboxEnforcementError(t("sandbox.error_symlink_escape", path=str(dosdevices)))
     dosdevices.mkdir(parents=True, exist_ok=True)
 
     c_link = dosdevices / "c:"
@@ -323,6 +449,7 @@ def resolve_wine_launch_target(
     bwrap_mode: bool,
     create_stage_dirs: bool = False,
     runtime_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> ResolvedTarget:
     """Translate *target_path* to a ``C:\\...`` path when ``Z:`` is disabled."""
     if not disable_z_drive:
@@ -339,12 +466,26 @@ def resolve_wine_launch_target(
     stage_dir = drive_c / "ExdexStage"
     win_staged = f"C:\\ExdexStage\\{target_path.name}"
 
+    if create_stage_dirs:
+        if drive_c.is_symlink():
+            raise SandboxEnforcementError(t("sandbox.error_symlink_escape", path=str(drive_c)))
+        if stage_dir.is_symlink():
+            stage_dir.unlink(missing_ok=True)
+        if not is_safe_prefix_subpath(stage_dir, prefix_path):
+            raise SandboxEnforcementError(t("sandbox.error_symlink_escape", path=str(stage_dir)))
+
     if bwrap_mode:
         tdir = target_path.parent
-        if is_unsafe_ro_dir(tdir, prefix_path, runtime_dir):
+        if is_unsafe_ro_dir(tdir, prefix_path, runtime_dir, env=env):
             dest_file = stage_dir / target_path.name
             if create_stage_dirs:
                 stage_dir.mkdir(parents=True, exist_ok=True)
+                if dest_file.is_symlink():
+                    dest_file.unlink(missing_ok=True)
+                if not is_safe_prefix_subpath(dest_file, prefix_path):
+                    raise SandboxEnforcementError(
+                        t("sandbox.error_symlink_escape", path=str(dest_file))
+                    )
                 if not dest_file.exists():
                     dest_file.touch()
             return ResolvedTarget(
@@ -362,6 +503,10 @@ def resolve_wine_launch_target(
     dest_file = stage_dir / target_path.name
     if create_stage_dirs and target_path.is_file():
         stage_dir.mkdir(parents=True, exist_ok=True)
+        if dest_file.is_symlink():
+            dest_file.unlink(missing_ok=True)
+        if not is_safe_prefix_subpath(dest_file, prefix_path):
+            raise SandboxEnforcementError(t("sandbox.error_symlink_escape", path=str(dest_file)))
         shutil.copy2(target_path, dest_file)
     return ResolvedTarget(
         launch_arg=win_staged,
@@ -422,6 +567,40 @@ def _bind_minimal_dev(
         _dev_bind(dev_root / "bus" / "usb")
 
 
+def _is_env_key_allowed(
+    key: str,
+    expose_x11: bool,
+    allow_audio: bool,
+    explicit_keys: set[str],
+) -> bool:
+    if key in explicit_keys:
+        return True
+    if key in _ALLOWED_ENV_EXACT:
+        return True
+    if expose_x11 and key in _ALLOWED_X11_ENV_EXACT:
+        return True
+    if allow_audio and key in _ALLOWED_AUDIO_ENV_EXACT:
+        return True
+    return any(key.startswith(pref) for pref in _ALLOWED_ENV_PREFIXES)
+
+
+def build_systemd_resource_limit_prefix(systemd_run_bin: str) -> list[str]:
+    """Return a ``systemd-run --user --scope`` prefix enforcing memory and task caps."""
+    return [
+        systemd_run_bin,
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "TasksMax=512",
+        "-p",
+        "MemoryHigh=75%",
+        "-p",
+        "MemoryMax=85%",
+        "--",
+    ]
+
+
 def build_bwrap_args(
     bwrap_bin: str,
     config: SandboxConfig,
@@ -431,16 +610,31 @@ def build_bwrap_args(
     cwd: Path,
     die_with_parent: bool = False,
     extra_ro_roots: tuple[Path, ...] | list[Path] = (),
+    extra_rw_roots: tuple[Path, ...] | list[Path] = (),
     stage_ro_bind: tuple[Path, Path] | None = None,
     dev_root: Path = Path("/dev"),
     runtime_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    explicit_env_keys: Iterable[str] = (),
+    allow_x11_override: bool | None = None,
 ) -> list[str]:
     """Build a hardened ``bwrap`` prefix command implementing *config*."""
     source_env = os.environ if env is None else env
     if runtime_dir is None:
         rt_str = source_env.get("XDG_RUNTIME_DIR")
         runtime_dir = Path(rt_str) if rt_str else None
+
+    has_wayland = bool(source_env.get("WAYLAND_DISPLAY", "").strip())
+    if not has_wayland and runtime_dir is not None and runtime_dir.is_dir():
+        try:
+            has_wayland = any(p.name.startswith("wayland-") for p in runtime_dir.iterdir())
+        except OSError:
+            has_wayland = False
+    expose_x11 = (
+        allow_x11_override
+        if allow_x11_override is not None
+        else (config.allow_x11 or not has_wayland)
+    )
 
     args: list[str] = [bwrap_bin]
     if die_with_parent:
@@ -491,7 +685,7 @@ def build_bwrap_args(
             tdir = tpath.parent
             if is_subpath(tdir, prefix_path):
                 continue
-            if is_unsafe_ro_dir(tdir, prefix_path, runtime_dir):
+            if is_unsafe_ro_dir(tdir, prefix_path, runtime_dir, env=source_env):
                 if tpath.exists() and tpath not in bound_ro:
                     args.extend(["--ro-bind", str(tpath), str(tpath)])
                     bound_ro.add(tpath)
@@ -503,33 +697,39 @@ def build_bwrap_args(
             cwd.exists()
             and not is_subpath(cwd, prefix_path)
             and cwd not in bound_ro
-            and not is_unsafe_ro_dir(cwd, prefix_path, runtime_dir)
+            and not is_unsafe_ro_dir(cwd, prefix_path, runtime_dir, env=source_env)
         ):
             args.extend(["--ro-bind", str(cwd), str(cwd)])
             bound_ro.add(cwd)
 
-    # Temporary filesystem: private --tmpfs /tmp + scoped X11 socket, or shared /tmp
+    # Temporary filesystem: private --tmpfs /tmp (+ scoped X11 socket if allowed), or shared /tmp
     if config.private_tmp:
         args.extend(["--tmpfs", "/tmp"])
-        x11_dir = Path("/tmp/.X11-unix")
-        if x11_dir.exists():
-            args.extend(["--bind", str(x11_dir), str(x11_dir)])
+        if expose_x11:
+            x11_dir = Path("/tmp/.X11-unix")
+            if x11_dir.exists():
+                args.extend(["--bind", str(x11_dir), str(x11_dir)])
     else:
         args.extend(["--bind", "/tmp", "/tmp"])
 
     if runtime_dir is not None:
         _bind_runtime_sockets(args, runtime_dir, allow_audio=config.allow_audio)
 
-    xauth_str = source_env.get("XAUTHORITY")
-    if xauth_str:
-        xauth_path = Path(xauth_str)
-        if xauth_path.is_file():
-            args.extend(["--ro-bind", str(xauth_path), str(xauth_path)])
+    if expose_x11:
+        xauth_str = source_env.get("XAUTHORITY")
+        if xauth_str:
+            xauth_path = Path(xauth_str)
+            if xauth_path.is_file():
+                args.extend(["--ro-bind", str(xauth_path), str(xauth_path)])
 
     # Writable prefix mounts
     args.extend(["--bind", str(prefix_path), str(prefix_path)])
     if config.isolate_home and not is_subpath(sandbox_home, prefix_path):
         args.extend(["--bind", str(sandbox_home), str(sandbox_home)])
+
+    for rw_root in extra_rw_roots:
+        if rw_root.exists() and not is_subpath(rw_root, prefix_path):
+            args.extend(["--bind", str(rw_root), str(rw_root)])
 
     # Staged external executable RO bind AFTER --bind <prefix_path> so it stays strictly RO
     if stage_ro_bind is not None:
@@ -556,7 +756,20 @@ def build_bwrap_args(
             if tpath.parent.resolve() == Path("/tmp").resolve() and tpath.exists():
                 args.extend(["--ro-bind", str(tpath), str(tpath)])
 
-    if config.isolate_home:
+    if config.isolate_namespaces:
+        explicit_set = {k for k in explicit_env_keys if k}
+        args.append("--clearenv")
+        for key in sorted(source_env.keys()):
+            if _is_env_key_allowed(key, expose_x11, config.allow_audio, explicit_set):
+                args.extend(["--setenv", key, str(source_env[key])])
+        if config.isolate_home:
+            args.extend(["--setenv", "HOME", str(sandbox_home)])
+            args.extend(["--setenv", "XDG_CONFIG_HOME", str(sandbox_home / ".config")])
+            args.extend(["--setenv", "XDG_DATA_HOME", str(sandbox_home / ".local" / "share")])
+            args.extend(["--setenv", "XDG_CACHE_HOME", str(sandbox_home / ".cache")])
+        if config.private_tmp:
+            args.extend(["--setenv", "TMPDIR", "/tmp"])
+    elif config.isolate_home:
         args.extend(["--setenv", "HOME", str(sandbox_home)])
 
     args.append("--")

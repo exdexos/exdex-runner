@@ -9,13 +9,17 @@ import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from exdex_runner.i18n import t
 from exdex_runner.integration import configure_wine_dxvk, harden_prefix_user_dirs
 from exdex_runner.models import AppEntry, SystemCapabilities
 from exdex_runner.paths import ExdexPaths
 from exdex_runner.sandbox import (
+    SandboxEnforcementError,
     apply_pressure_vessel_sandbox,
     build_bwrap_args,
+    build_systemd_resource_limit_prefix,
     configure_z_drive,
+    is_strict_sandbox,
     is_subpath,
     is_unsafe_ro_dir,
     resolve_wine_launch_target,
@@ -141,8 +145,69 @@ def build_launch_spec(
         )
 
     sandbox_cfg = entry.resolved_sandbox_config()
+    strict_sandbox = is_strict_sandbox(sandbox_cfg)
     runtime_dir_str = env.get("XDG_RUNTIME_DIR")
     runtime_dir = Path(runtime_dir_str) if runtime_dir_str else None
+    gamescope_active = bool(entry.gamescope and capabilities.gamescope)
+    effective_gamescope_args = list(entry.gamescope_args)
+
+    # Discrete GPU offload (hybrid laptops) — set before bwrap --clearenv so vars propagate
+    if entry.use_discrete_gpu:
+        if capabilities.discrete_gpu_vendor == "nvidia":
+            env["__NV_PRIME_RENDER_OFFLOAD"] = "1"
+            env["__NV_PRIME_RENDER_OFFLOAD_PROVIDER"] = "NVIDIA-G0"
+            env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+            env["__VK_LAYER_NV_optimus"] = "NVIDIA_only"
+            env["DRI_PRIME"] = "1"
+        elif capabilities.discrete_gpu_vendor == "amd":
+            env["DRI_PRIME"] = "1"
+            if capabilities.discrete_gpu_pci_id:
+                env["MESA_VK_DEVICE_SELECT"] = f"{capabilities.discrete_gpu_pci_id}!"
+        else:
+            env["DRI_PRIME"] = "1"
+            if not capabilities.has_discrete_gpu:
+                warnings.append(
+                    "Use discrete GPU enabled but no secondary/discrete GPU was detected; applying DRI_PRIME=1."
+                )
+
+    # HDR support (Gamescope --hdr-enabled vs native KDE Plasma Wayland HDR)
+    if entry.hdr:
+        env["DXVK_HDR"] = "1"
+        env["ENABLE_HDR_WSI"] = "1"
+        if gamescope_active:
+            if "--hdr-enabled" not in effective_gamescope_args:
+                effective_gamescope_args.append("--hdr-enabled")
+            if effective_runner == "umu":
+                env["PROTON_ENABLE_HDR"] = "1"
+                env.pop("PROTON_ENABLE_WAYLAND", None)
+        else:
+            if effective_runner == "umu":
+                env["PROTON_ENABLE_WAYLAND"] = "1"
+                env["PROTON_ENABLE_HDR"] = "1"
+            elif capabilities.wayland_session:
+                warnings.append(
+                    "HDR enabled on plain Wine without Gamescope; switch to Proton (umu-run) or enable Gamescope for best HDR support."
+                )
+            if not capabilities.wayland_session:
+                warnings.append(
+                    "HDR enabled without Wayland or Gamescope; HDR requires KDE Plasma Wayland or Gamescope."
+                )
+
+    # X11 lockdown when allow_x11 is disabled on Wayland (unless Gamescope supplies isolated XWayland)
+    has_wayland_env = bool(capabilities.wayland_session or env.get("WAYLAND_DISPLAY", "").strip())
+    if sandbox_cfg.is_enabled and not sandbox_cfg.allow_x11 and not gamescope_active:
+        if has_wayland_env:
+            if effective_runner == "umu":
+                env["PROTON_ENABLE_WAYLAND"] = "1"
+        else:
+            warnings.append(
+                "Host is running X11; X11 display socket remains exposed (switch to Wayland or enable Gamescope for display isolation)."
+            )
+
+    # Apply custom user env vars before bwrap --clearenv so explicit overrides propagate
+    for key, value in entry.env_vars.items():
+        if key:
+            env[key] = value
 
     if effective_runner == "umu":
         umu_bin = capabilities.umu_run or "umu-run"
@@ -173,6 +238,10 @@ def build_launch_spec(
             and proton_script.is_file()
         )
         if sandbox_cfg.is_enabled and sandbox_cfg.bypass_pressure_vessel and not can_bypass_pv:
+            if strict_sandbox:
+                if not capabilities.bwrap:
+                    raise SandboxEnforcementError(t("sandbox.error_bwrap_missing"))
+                raise SandboxEnforcementError(t("sandbox.error_proton_missing_maximum"))
             warnings.append(
                 "Bypass pressure-vessel requested, but local Proton or bwrap was not found; "
                 "falling back to customized pressure-vessel."
@@ -185,6 +254,7 @@ def build_launch_spec(
                 disable_z_drive=sandbox_cfg.disable_z_drive,
                 bwrap_mode=True,
                 runtime_dir=runtime_dir,
+                env=env,
             )
             env["STEAM_COMPAT_DATA_PATH"] = str(prefix_path)
             env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(sandbox_home / ".steam")
@@ -204,6 +274,8 @@ def build_launch_spec(
                 stage_ro_bind=resolved_target.stage_ro_bind,
                 runtime_dir=runtime_dir,
                 env=env,
+                explicit_env_keys=entry.env_vars.keys(),
+                allow_x11_override=True if gamescope_active else None,
             )
             core_cmd = bwrap_prefix + inner_cmd
         else:
@@ -213,6 +285,7 @@ def build_launch_spec(
                 disable_z_drive=sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive,
                 bwrap_mode=False,
                 runtime_dir=runtime_dir,
+                env=env,
             )
             if sandbox_cfg.is_enabled:
                 # Preserve host XDG_DATA_HOME / XDG_CACHE_HOME so umu-run shares its runtime/Proton cache
@@ -237,18 +310,23 @@ def build_launch_spec(
                         *core_cmd,
                     ]
                 else:
+                    if strict_sandbox:
+                        raise SandboxEnforcementError(t("sandbox.error_unshare_missing_maximum"))
                     warnings.append(
                         "Network isolation requested on umu-run, but 'unshare' binary was not found."
                     )
     else:
         wine_bin = entry.wine_binary or capabilities.wine or "wine"
         use_bwrap = sandbox_cfg.is_enabled and bool(capabilities.bwrap)
+        if sandbox_cfg.is_enabled and not capabilities.bwrap and strict_sandbox:
+            raise SandboxEnforcementError(t("sandbox.error_bwrap_missing"))
         resolved_target = resolve_wine_launch_target(
             target_path=target_path,
             prefix_path=prefix_path,
             disable_z_drive=sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive,
             bwrap_mode=use_bwrap,
             runtime_dir=runtime_dir,
+            env=env,
         )
         if is_msi:
             core_cmd = [wine_bin, "msiexec", "/i", resolved_target.launch_arg, *entry.extra_args]
@@ -280,6 +358,8 @@ def build_launch_spec(
                         stage_ro_bind=resolved_target.stage_ro_bind,
                         runtime_dir=runtime_dir,
                         env=env,
+                        explicit_env_keys=entry.env_vars.keys(),
+                        allow_x11_override=True if gamescope_active else None,
                     )
                     + core_cmd
                 )
@@ -290,54 +370,14 @@ def build_launch_spec(
                     "bubblewrap (bwrap) not found; running with isolated HOME only (no mount sandbox)."
                 )
 
-    # Discrete GPU offload (hybrid laptops)
-    if entry.use_discrete_gpu:
-        if capabilities.discrete_gpu_vendor == "nvidia":
-            env["__NV_PRIME_RENDER_OFFLOAD"] = "1"
-            env["__NV_PRIME_RENDER_OFFLOAD_PROVIDER"] = "NVIDIA-G0"
-            env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
-            env["__VK_LAYER_NV_optimus"] = "NVIDIA_only"
-            env["DRI_PRIME"] = "1"
-        elif capabilities.discrete_gpu_vendor == "amd":
-            env["DRI_PRIME"] = "1"
-            if capabilities.discrete_gpu_pci_id:
-                env["MESA_VK_DEVICE_SELECT"] = f"{capabilities.discrete_gpu_pci_id}!"
+    # Apply systemd user cgroup resource caps around the sandboxed payload when requested
+    if sandbox_cfg.is_enabled and sandbox_cfg.limit_resources:
+        if capabilities.systemd_run and capabilities.systemd_user_available:
+            core_cmd = build_systemd_resource_limit_prefix(capabilities.systemd_run) + core_cmd
         else:
-            env["DRI_PRIME"] = "1"
-            if not capabilities.has_discrete_gpu:
-                warnings.append(
-                    "Use discrete GPU enabled but no secondary/discrete GPU was detected; applying DRI_PRIME=1."
-                )
-
-    # HDR support (Gamescope --hdr-enabled vs native KDE Plasma Wayland HDR)
-    gamescope_active = bool(entry.gamescope and capabilities.gamescope)
-    effective_gamescope_args = list(entry.gamescope_args)
-    if entry.hdr:
-        env["DXVK_HDR"] = "1"
-        env["ENABLE_HDR_WSI"] = "1"
-        if gamescope_active:
-            if "--hdr-enabled" not in effective_gamescope_args:
-                effective_gamescope_args.append("--hdr-enabled")
-            if effective_runner == "umu":
-                env["PROTON_ENABLE_HDR"] = "1"
-                env.pop("PROTON_ENABLE_WAYLAND", None)
-        else:
-            if effective_runner == "umu":
-                env["PROTON_ENABLE_WAYLAND"] = "1"
-                env["PROTON_ENABLE_HDR"] = "1"
-            elif capabilities.wayland_session:
-                warnings.append(
-                    "HDR enabled on plain Wine without Gamescope; switch to Proton (umu-run) or enable Gamescope for best HDR support."
-                )
-            if not capabilities.wayland_session:
-                warnings.append(
-                    "HDR enabled without Wayland or Gamescope; HDR requires KDE Plasma Wayland or Gamescope."
-                )
-
-    # Apply custom user env vars last so user explicitly wins
-    for key, value in entry.env_vars.items():
-        if key:
-            env[key] = value
+            warnings.append(
+                "Resource limits requested, but systemd user scope (systemd-run) is not available."
+            )
 
     # Apply performance wrappers outer-to-inner: gamescope -> gamemoderun -> mangohud -> core_cmd
     argv = list(core_cmd)
@@ -374,39 +414,119 @@ def _prepare_prefix_dirs(prefix_path: Path, sandbox_enabled: bool) -> None:
         harden_prefix_user_dirs(prefix_path)
 
 
+def build_sandboxed_helper_command(
+    entry: AppEntry,
+    inner_cmd: list[str],
+    capabilities: SystemCapabilities,
+    *,
+    allow_network: bool = False,
+    extra_ro_roots: tuple[Path, ...] | list[Path] = (),
+    extra_rw_roots: tuple[Path, ...] | list[Path] = (),
+    env_overrides: dict[str, str] | None = None,
+    die_with_parent: bool = True,
+) -> tuple[list[str], dict[str, str]]:
+    """Wrap a prefix helper tool (wineboot/winecfg/winetricks) inside the app's sandbox."""
+    prefix_path = Path(entry.prefix_path)
+    sandbox_home = prefix_path / "sandbox_home"
+    sandbox_cfg = entry.resolved_sandbox_config()
+    effective_runner = (
+        "wine" if (entry.runner == "umu" and not capabilities.umu_run) else entry.runner
+    )
+
+    env = dict(os.environ)
+    env["WINEPREFIX"] = str(prefix_path)
+    env["WINEARCH"] = "win64" if effective_runner == "umu" else entry.wine_arch
+    env["WINEDLLOVERRIDES"] = _format_dll_overrides(entry.dll_overrides)
+    if env_overrides:
+        env.update(env_overrides)
+
+    if not sandbox_cfg.is_enabled:
+        return list(inner_cmd), env
+
+    sandbox_home.mkdir(parents=True, exist_ok=True)
+    runtime_dir_str = env.get("XDG_RUNTIME_DIR")
+    runtime_dir = Path(runtime_dir_str) if runtime_dir_str else None
+
+    if capabilities.bwrap:
+        helper_cfg = replace(
+            sandbox_cfg,
+            allow_network=allow_network,
+            disable_z_drive=False,
+            shared_user_dirs=[],
+            shared_paths=[],
+        )
+        ro_roots = list(extra_ro_roots)
+        if effective_runner == "wine":
+            wine_ro = _wine_runner_ro_bind_path(
+                entry.wine_binary or capabilities.wine, prefix_path, runtime_dir
+            )
+            if wine_ro is not None and wine_ro not in ro_roots:
+                ro_roots.append(wine_ro)
+        bwrap_args = build_bwrap_args(
+            bwrap_bin=capabilities.bwrap,
+            config=helper_cfg,
+            prefix_path=prefix_path,
+            target_path=prefix_path,
+            sandbox_home=sandbox_home,
+            cwd=prefix_path,
+            die_with_parent=die_with_parent,
+            extra_ro_roots=ro_roots,
+            extra_rw_roots=extra_rw_roots,
+            runtime_dir=runtime_dir,
+            env=env,
+            explicit_env_keys=(env_overrides or {}).keys(),
+        )
+        return bwrap_args + list(inner_cmd), env
+
+    if is_strict_sandbox(sandbox_cfg):
+        raise SandboxEnforcementError(t("sandbox.error_bwrap_missing"))
+
+    if sandbox_cfg.isolate_home:
+        env["HOME"] = str(sandbox_home)
+    return list(inner_cmd), env
+
+
 def _ensure_wine_prefix_initialized(
     prefix_path: Path,
     entry: AppEntry,
     capabilities: SystemCapabilities,
+    state_dir: Path | None = None,
 ) -> None:
-    """Initialize a fresh plain-Wine prefix and apply requested Windows version."""
+    """Initialize a fresh plain-Wine prefix and apply requested Windows version inside the sandbox."""
     sys32 = prefix_path / "drive_c" / "windows" / "system32"
-    base_env = dict(os.environ)
-    base_env["WINEPREFIX"] = str(prefix_path)
-    base_env["WINEARCH"] = entry.wine_arch
-    base_env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
-    if entry.sandbox_enabled:
-        base_env["HOME"] = str(prefix_path / "sandbox_home")
+    marker_root = state_dir if state_dir is not None else prefix_path
+    ver_marker = marker_root / ".exdex-winver"
+    sandbox_cfg = entry.resolved_sandbox_config()
+    helper_entry = replace(entry, prefix_path=str(prefix_path))
 
     if not sys32.is_dir():
         wineboot = _resolve_wine_sibling_tool(entry.wine_binary, "wineboot")
         if wineboot:
-            subprocess.run([wineboot, "-u"], env=base_env, check=False, capture_output=True)
-            if entry.sandbox_enabled:
+            cmd, env = build_sandboxed_helper_command(
+                helper_entry,
+                [wineboot, "-u"],
+                capabilities,
+                allow_network=False,
+                die_with_parent=True,
+            )
+            subprocess.run(cmd, env=env, check=False, capture_output=True)
+            if sandbox_cfg.is_enabled:
                 harden_prefix_user_dirs(prefix_path)
 
-    # Apply Windows version if changed since last tracked value
-    ver_marker = prefix_path / ".exdex-winver"
+    # Apply Windows version if changed since last tracked value (stored in host-only state_dir)
     recorded = ver_marker.read_text(encoding="utf-8").strip() if ver_marker.exists() else ""
     if entry.windows_version and recorded != entry.windows_version and sys32.is_dir():
         winecfg = _resolve_wine_sibling_tool(entry.wine_binary, "winecfg")
         if winecfg:
-            subprocess.run(
+            cmd, env = build_sandboxed_helper_command(
+                helper_entry,
                 [winecfg, "-v", entry.windows_version],
-                env=base_env,
-                check=False,
-                capture_output=True,
+                capabilities,
+                allow_network=False,
+                die_with_parent=True,
             )
+            subprocess.run(cmd, env=env, check=False, capture_output=True)
+            marker_root.mkdir(parents=True, exist_ok=True)
             ver_marker.write_text(entry.windows_version + "\n", encoding="utf-8")
 
 
@@ -436,20 +556,26 @@ def launch_app(
 
     # Resolve effective runner first so umu->wine fallback gets Wine DXVK/prefix init too
     effective_runner = "wine" if (entry.runner == "umu" and not capabilities.umu_run) else entry.runner
+    state_dir = paths.app_state_dir(entry.id)
+    state_dir.mkdir(parents=True, exist_ok=True)
     dxvk_overrides: dict[str, str] = {}
     if effective_runner == "wine":
         if entry.dxvk or entry.vkd3d or entry.windows_version or (sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive):
-            _ensure_wine_prefix_initialized(prefix_path, entry, capabilities)
+            _ensure_wine_prefix_initialized(prefix_path, entry, capabilities, state_dir=state_dir)
         dxvk_overrides = configure_wine_dxvk(
             prefix_path,
             entry.dxvk,
             entry.vkd3d,
             capabilities,
             wine_arch=entry.wine_arch,
+            state_dir=state_dir,
+            sandbox_cfg=sandbox_cfg,
         )
 
     # Apply Z: drive policy and prepare any ExdexStage mountpoint / staged copy
     configure_z_drive(prefix_path, sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive)
+    runtime_dir_str = os.environ.get("XDG_RUNTIME_DIR")
+    runtime_dir = Path(runtime_dir_str) if runtime_dir_str else None
     if sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive:
         use_bwrap = (effective_runner == "wine" and bool(capabilities.bwrap)) or (
             effective_runner == "umu" and sandbox_cfg.bypass_pressure_vessel and bool(capabilities.bwrap)
@@ -460,6 +586,8 @@ def launch_app(
             disable_z_drive=True,
             bwrap_mode=use_bwrap,
             create_stage_dirs=True,
+            runtime_dir=runtime_dir,
+            env=os.environ,
         )
 
     spec = build_launch_spec(
@@ -497,9 +625,14 @@ def launch_app(
 
     try:
         rc = proc.wait()
-        if spec.effective_runner == "wine":
+        used_isolated_bwrap = (
+            sandbox_cfg.is_enabled
+            and bool(capabilities.bwrap)
+            and (sandbox_cfg.private_tmp or sandbox_cfg.isolate_namespaces)
+        )
+        if spec.effective_runner == "wine" and not used_isolated_bwrap:
             _wait_for_wineserver(prefix_path, spec.env, wine_binary=entry.wine_binary)
-        if entry.sandbox_enabled:
+        if sandbox_cfg.is_enabled:
             harden_prefix_user_dirs(prefix_path)
         return rc
     finally:
@@ -539,29 +672,104 @@ def run_prefix_tool(
     tool: str,
     capabilities: SystemCapabilities,
 ) -> subprocess.Popen:
-    """Launch ``winecfg`` or ``winetricks`` safely targeting *entry*'s prefix."""
+    """Launch ``winecfg`` or ``winetricks`` safely targeting *entry*'s prefix inside its sandbox."""
     if not entry.prefix_path or not entry.prefix_path.strip():
         raise ValueError("Cannot run prefix tool without an initialized prefix_path.")
 
-    env = dict(os.environ)
-    env["WINEPREFIX"] = entry.prefix_path
-    env["WINEARCH"] = "win64" if entry.runner == "umu" else entry.wine_arch
-    env["WINEDLLOVERRIDES"] = _format_dll_overrides(entry.dll_overrides)
+    prefix_path = Path(entry.prefix_path)
+    sandbox_home = prefix_path / "sandbox_home"
+    sandbox_cfg = entry.resolved_sandbox_config()
+    strict_sandbox = is_strict_sandbox(sandbox_cfg)
 
     if tool == "winecfg":
         if entry.runner == "umu" and capabilities.umu_run:
             discovered_protons = capabilities.resolved_proton_runtimes()
-            if entry.proton_path:
-                env["PROTONPATH"] = entry.proton_path
-            elif discovered_protons:
-                env["PROTONPATH"] = discovered_protons[0].path
+            proton_path = entry.proton_path or (
+                discovered_protons[0].path if discovered_protons else None
+            )
+            proton_script = Path(proton_path) / "proton" if proton_path else None
+            if sandbox_cfg.is_enabled and sandbox_cfg.bypass_pressure_vessel:
+                if not capabilities.bwrap:
+                    if strict_sandbox:
+                        raise SandboxEnforcementError(t("sandbox.error_bwrap_missing"))
+                elif proton_script is not None and proton_script.is_file() and proton_path is not None:
+                    cmd, env = build_sandboxed_helper_command(
+                        entry,
+                        [str(proton_script), "run", "winecfg"],
+                        capabilities,
+                        allow_network=False,
+                        extra_ro_roots=(Path(proton_path),),
+                        env_overrides={
+                            "PROTONPATH": proton_path,
+                            "STEAM_COMPAT_DATA_PATH": str(prefix_path),
+                            "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(sandbox_home / ".steam"),
+                        },
+                        die_with_parent=False,
+                    )
+                    return subprocess.Popen(cmd, env=env)
+                elif strict_sandbox:
+                    raise SandboxEnforcementError(t("sandbox.error_proton_missing_maximum"))
+
+            env = dict(os.environ)
+            host_home = Path(env.get("HOME") or Path.home())
+            env["WINEPREFIX"] = entry.prefix_path
+            env["WINEARCH"] = "win64"
+            env["WINEDLLOVERRIDES"] = _format_dll_overrides(entry.dll_overrides)
+            if proton_path:
+                env["PROTONPATH"] = proton_path
             cmd = [capabilities.umu_run, "winecfg"]
-        else:
-            cmd = [_resolve_wine_sibling_tool(entry.wine_binary, "winecfg") or "winecfg"]
-    elif tool == "winetricks":
+            if sandbox_cfg.is_enabled:
+                sandbox_home.mkdir(parents=True, exist_ok=True)
+                env.setdefault("XDG_DATA_HOME", str(host_home / ".local" / "share"))
+                env.setdefault("XDG_CACHE_HOME", str(host_home / ".cache"))
+                apply_pressure_vessel_sandbox(env, sandbox_cfg, sandbox_home, env_source=env)
+                if not sandbox_cfg.allow_network:
+                    if capabilities.unshare:
+                        env["UMU_RUNTIME_UPDATE"] = "0"
+                        cmd = [
+                            capabilities.unshare,
+                            "--user",
+                            "--map-current-user",
+                            "--net",
+                            "--",
+                            *cmd,
+                        ]
+                    elif strict_sandbox:
+                        raise SandboxEnforcementError(t("sandbox.error_unshare_missing_maximum"))
+            return subprocess.Popen(cmd, env=env)
+
+        winecfg_bin = _resolve_wine_sibling_tool(entry.wine_binary, "winecfg") or "winecfg"
+        cmd, env = build_sandboxed_helper_command(
+            entry,
+            [winecfg_bin],
+            capabilities,
+            allow_network=False,
+            die_with_parent=False,
+        )
+        return subprocess.Popen(cmd, env=env)
+
+    if tool == "winetricks":
+        winetricks_bin = capabilities.winetricks or shutil.which("winetricks") or "winetricks"
+        env_overrides: dict[str, str] = {}
+        extra_ro: list[Path] = []
         if entry.wine_binary:
-            env["WINE"] = entry.wine_binary
-        cmd = [capabilities.winetricks or shutil.which("winetricks") or "winetricks"]
-    else:
-        raise ValueError(f"Unsupported prefix tool: {tool!r}")
-    return subprocess.Popen(cmd, env=env)
+            env_overrides["WINE"] = entry.wine_binary
+        extra_rw: list[Path] = []
+        if sandbox_cfg.is_enabled:
+            w_cache = Path(os.environ.get("HOME") or Path.home()) / ".cache" / "winetricks"
+            w_cache.mkdir(parents=True, exist_ok=True)
+            extra_rw.append(w_cache)
+            env_overrides["W_CACHE"] = str(w_cache)
+        cmd, env = build_sandboxed_helper_command(
+            entry,
+            [winetricks_bin],
+            capabilities,
+            allow_network=sandbox_cfg.allow_network,
+            extra_ro_roots=extra_ro,
+            extra_rw_roots=extra_rw,
+            env_overrides=env_overrides,
+            die_with_parent=False,
+        )
+        return subprocess.Popen(cmd, env=env)
+
+    raise ValueError(f"Unsupported prefix tool: {tool!r}")

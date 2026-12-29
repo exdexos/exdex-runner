@@ -250,3 +250,29 @@ def test_detect_gpus_single_and_hybrid_laptops(tmp_path: Path):
     assert caps_amd.discrete_gpu_vendor == "amd"
     assert caps_amd.discrete_gpu_pci_id == "1002:7480"
     assert caps_amd.wayland_session is False
+
+
+def test_configure_wine_dxvk_rejects_symlinked_system32_and_uses_state_dir(tmp_path: Path):
+    dxvk_dir = tmp_path / "dxvk"
+    (dxvk_dir / "x64").mkdir(parents=True)
+    (dxvk_dir / "x64" / "d3d11.dll").write_bytes(b"DXVK64")
+
+    host_dir = tmp_path / "host_sensitive"
+    host_dir.mkdir()
+
+    prefix = tmp_path / "pfx"
+    (prefix / "drive_c" / "windows").mkdir(parents=True)
+    (prefix / "drive_c" / "windows" / "system32").symlink_to(host_dir)
+
+    state_dir = tmp_path / "state" / "app-1"
+    caps = SystemCapabilities(wine="/usr/bin/wine", dxvk_dir=str(dxvk_dir))
+    overrides = configure_wine_dxvk(
+        prefix,
+        enable_dxvk=True,
+        enable_vkd3d=False,
+        capabilities=caps,
+        state_dir=state_dir,
+    )
+    assert overrides == {}
+    assert not (host_dir / "d3d11.dll").exists()
+    assert not (state_dir / ".exdex-dxvk").exists()

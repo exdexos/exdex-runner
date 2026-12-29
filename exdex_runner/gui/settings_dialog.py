@@ -31,6 +31,7 @@ from exdex_runner.i18n import t, translate_profile
 from exdex_runner.models import AppEntry, SystemCapabilities
 from exdex_runner.profiles import PROFILE_NAMES, apply_profile
 from exdex_runner.runner import run_prefix_tool
+from exdex_runner.sandbox import SandboxEnforcementError
 
 
 class SettingsDialog(QDialog):
@@ -431,7 +432,7 @@ class SettingsDialog(QDialog):
     def _run_tool(self, tool: str) -> None:
         try:
             run_prefix_tool(self.updated_entry(), tool, self._caps)
-        except OSError as exc:
+        except (OSError, ValueError, SandboxEnforcementError) as exc:
             QMessageBox.warning(
                 self,
                 t("settings.launch_failed_title"),

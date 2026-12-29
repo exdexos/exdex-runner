@@ -493,13 +493,15 @@ def test_flatseal_sandbox_widget_and_dialogs(qapp, tmp_path: Path):
     assert sw.disable_z_check.isChecked() is True
     assert sw.bypass_pv_check.isEnabled() is True
 
-    # Switch to Maximum preset -> network off, input off, IPC isolated, bypass PV on, GPU stays on
+    # Switch to Maximum preset -> network off, X11 off, input off, IPC isolated, resource limits on, bypass PV on, GPU stays on
     max_idx = sw.profile_combo.findData("maximum")
     sw.profile_combo.setCurrentIndex(max_idx)
     assert sw.allow_network_check.isChecked() is False
+    assert sw.allow_x11_check.isChecked() is False
     assert sw.allow_gpu_check.isChecked() is True
     assert sw.allow_input_check.isChecked() is False
     assert sw.isolate_ipc_check.isChecked() is True
+    assert sw.limit_resources_check.isChecked() is True
     assert sw.bypass_pv_check.isChecked() is True
 
     # Toggle one switch -> flips profile to custom

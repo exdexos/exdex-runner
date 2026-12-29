@@ -293,10 +293,10 @@ def test_install_dependencies_handles_bundled_3010_fallback_toggle_sandbox_and_c
     def fake_run(cmd, **kw):
         calls.append(list(cmd))
         # Bundled VC returns 3010 (reboot required = success)
-        if str(bundled_vc) in cmd:
+        if any("vc_redist.x64.exe" in tok for tok in cmd):
             return SimpleNamespace(returncode=3010, stdout="VC OK\n")
         # Bundled DX fails with 1603 -> falls back to winetricks
-        if str(bundled_dx) in cmd:
+        if any("DXSETUP.exe" in tok for tok in cmd):
             return SimpleNamespace(returncode=1603, stdout="DX FAIL\n")
         return SimpleNamespace(returncode=0, stdout="WT OK\n")
 
@@ -335,7 +335,8 @@ def test_install_dependencies_handles_bundled_3010_fallback_toggle_sandbox_and_c
     assert "vcrun2022" in updated.installed_deps
     assert "d3dx9" in updated.installed_deps
     assert "openal" not in updated.installed_deps
-    assert (pfx / ".exdex-deps.json").is_file()
+    assert (paths.app_state_dir("game-1") / "deps.json").is_file()
+    assert not (pfx / ".exdex-deps.json").exists()
     assert (paths.logs_dir / "game-1-deps.log").is_file()
     assert len(hardened) >= 2
 
@@ -352,3 +353,71 @@ def test_install_dependency_degrades_cleanly_without_winetricks(monkeypatch, tmp
     res = install_dependency(dep, entry, paths, caps)
     assert res.success is False
     assert res.error and "winetricks" in res.error.lower()
+
+
+def test_bundled_installer_sandboxed_in_standard_and_blocked_in_maximum(monkeypatch, tmp_path: Path):
+    from exdex_runner.sandbox import apply_sandbox_profile
+
+    paths = _paths(tmp_path)
+    pfx = paths.prefixes_dir / "crack-1"
+    (pfx / "drive_c" / "windows" / "system32").mkdir(parents=True)
+    bundled_vc = tmp_path / "RepackGame" / "vc_redist.x64.exe"
+    bundled_vc.parent.mkdir(parents=True)
+    bundled_vc.write_bytes(b"MZ")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="OK\n")
+
+    monkeypatch.setattr("exdex_runner.deps.subprocess.run", fake_run)
+    monkeypatch.setattr("exdex_runner.runner.subprocess.run", fake_run)
+
+    dep = DetectedDependency(
+        "vcrun2022",
+        "VC++",
+        "vcrun2022",
+        "safe",
+        "vcredist",
+        "pe_import",
+        "vcruntime140.dll",
+        bundled_installer_path=str(bundled_vc),
+    )
+    caps = SystemCapabilities(wine="/usr/bin/wine", bwrap="/usr/bin/bwrap", winetricks="/usr/bin/winetricks")
+
+    # Standard profile: bundled installer runs INSIDE bwrap, never raw wine
+    entry_std = AppEntry(
+        id="crack-std",
+        name="GameStd",
+        source_path=str(pfx / "drive_c" / "Game.exe"),
+        prefix_path=str(pfx),
+        sandbox_config=apply_sandbox_profile("standard").to_dict(),
+    )
+    res_std = install_dependency(dep, entry_std, paths, caps, prefer_bundled=True)
+    assert res_std.success is True and res_std.method == "bundled_installer"
+    bundled_call = next(c for c in calls if any("vc_redist.x64.exe" in tok for tok in c))
+    assert bundled_call[0] == "/usr/bin/bwrap"
+    assert "--clearenv" in bundled_call
+
+    # Maximum profile: untrusted bundled installer is SKIPPED completely; winetricks runs inside bwrap
+    calls.clear()
+    entry_max = AppEntry(
+        id="crack-max",
+        name="GameMax",
+        source_path=str(pfx / "drive_c" / "Game.exe"),
+        prefix_path=str(pfx),
+        sandbox_config=apply_sandbox_profile("maximum").to_dict(),
+    )
+    res_max = install_dependency(dep, entry_max, paths, caps, prefer_bundled=True)
+    assert res_max.method == "winetricks"
+    assert not any(any("vc_redist.x64.exe" in tok for tok in c) for c in calls)
+    wt_call = next(c for c in calls if "/usr/bin/winetricks" in c)
+    assert wt_call[0] == "/usr/bin/bwrap"
+    assert "--unshare-net" in wt_call
+
+    # Maximum profile without bwrap: fails closed
+    caps_no_bwrap = SystemCapabilities(wine="/usr/bin/wine", bwrap=None, winetricks="/usr/bin/winetricks")
+    res_fail = install_dependency(dep, entry_max, paths, caps_no_bwrap, prefer_bundled=True)
+    assert res_fail.success is False
+    assert res_fail.error and "bwrap" in res_fail.error.lower()

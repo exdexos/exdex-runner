@@ -34,6 +34,7 @@ from exdex_runner.models import AppEntry, GlobalSettings, SystemCapabilities
 from exdex_runner.paths import ExdexPaths
 from exdex_runner.registry import AppRegistry
 from exdex_runner.runner import run_prefix_tool
+from exdex_runner.sandbox import SandboxEnforcementError
 
 
 class _DepInstallWorker(QThread):
@@ -243,13 +244,19 @@ class DependenciesDialog(QDialog):
             else []
         )
         log_deps = analyze_app_log(self._paths.logs_dir / f"{self._entry.id}.log")
-        self._deps = merge_and_resolve_dependencies(static_deps, log_deps, self._entry, effective_runner)
+        self._deps = merge_and_resolve_dependencies(
+            static_deps,
+            log_deps,
+            self._entry,
+            effective_runner,
+            state_dir=self._paths.app_state_dir(self._entry.id),
+        )
         self._populate_table()
 
     def _on_open_winetricks(self) -> None:
         try:
             run_prefix_tool(self._entry, "winetricks", self._caps)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, SandboxEnforcementError) as exc:
             QMessageBox.warning(
                 self,
                 t("settings.launch_failed_title"),

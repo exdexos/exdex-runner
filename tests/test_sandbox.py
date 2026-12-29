@@ -46,12 +46,14 @@ def test_sandbox_presets_and_roundtrip():
     assert mx.disable_z_drive is True
     assert mx.allow_network is False
     assert mx.allow_gpu is True
+    assert mx.allow_x11 is False
     assert mx.allow_input_devices is False
     assert mx.allow_webcam_usb is False
     assert mx.private_tmp is True
     assert mx.isolate_namespaces is True
     assert mx.isolate_ipc is True
     assert mx.minimal_dev is True
+    assert mx.limit_resources is True
     assert mx.bypass_pressure_vessel is True
 
     # Serialization round-trip
@@ -235,3 +237,140 @@ def test_apply_pressure_vessel_sandbox_sets_home_pid_and_ro_rw_shares(tmp_path: 
     assert env["PRESSURE_VESSEL_SHARE_PID"] == "0"
     assert env["PRESSURE_VESSEL_FILESYSTEMS_RO"] == str(ro)
     assert env["PRESSURE_VESSEL_FILESYSTEMS_RW"] == str(rw)
+
+
+def test_bwrap_clearenv_strips_host_secrets_and_blocks_x11_on_wayland(tmp_path: Path):
+    rt_dir = tmp_path / "run"
+    rt_dir.mkdir()
+    (rt_dir / "wayland-0").write_text("")
+    xauth = tmp_path / ".Xauthority"
+    xauth.write_bytes(b"cookie")
+
+    pfx = tmp_path / "pfx"
+    exe = pfx / "drive_c" / "Game.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+
+    host_env = {
+        "PATH": "/usr/bin",
+        "DISPLAY": ":0",
+        "WAYLAND_DISPLAY": "wayland-0",
+        "XDG_RUNTIME_DIR": str(rt_dir),
+        "XAUTHORITY": str(xauth),
+        "WINEPREFIX": str(pfx),
+        "AWS_SECRET_ACCESS_KEY": "super-secret-aws",
+        "GITHUB_TOKEN": "ghp_secret",
+        "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "MY_EXPLICIT_VAR": "allowed-value",
+    }
+
+    mx = apply_sandbox_profile("maximum")
+    argv_mx = build_bwrap_args(
+        bwrap_bin="/usr/bin/bwrap",
+        config=mx,
+        prefix_path=pfx,
+        target_path=exe,
+        sandbox_home=pfx / "sandbox_home",
+        cwd=exe.parent,
+        runtime_dir=rt_dir,
+        env=host_env,
+        explicit_env_keys=("MY_EXPLICIT_VAR",),
+    )
+    assert "--clearenv" in argv_mx
+    setenv_map = {
+        argv_mx[i + 1]: argv_mx[i + 2]
+        for i, tok in enumerate(argv_mx)
+        if tok == "--setenv"
+    }
+    # Host secrets must NEVER be forwarded
+    for secret_key in ("AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS"):
+        assert secret_key not in setenv_map
+    # Safe & explicit vars forwarded
+    assert setenv_map["WINEPREFIX"] == str(pfx)
+    assert setenv_map["WAYLAND_DISPLAY"] == "wayland-0"
+    assert setenv_map["MY_EXPLICIT_VAR"] == "allowed-value"
+    assert setenv_map["HOME"] == str(pfx / "sandbox_home")
+    assert setenv_map["TMPDIR"] == "/tmp"
+    # Maximum on Wayland blocks X11 socket, XAUTHORITY, and DISPLAY
+    assert "DISPLAY" not in setenv_map
+    assert "XAUTHORITY" not in setenv_map
+    binds = [(argv_mx[i + 1], argv_mx[i + 2]) for i, tok in enumerate(argv_mx) if tok == "--bind"]
+    ro_binds = [(argv_mx[i + 1], argv_mx[i + 2]) for i, tok in enumerate(argv_mx) if tok == "--ro-bind"]
+    assert ("/tmp/.X11-unix", "/tmp/.X11-unix") not in binds
+    assert (str(xauth), str(xauth)) not in ro_binds
+
+    # Standard profile keeps X11 bound and still strips host secrets
+    std = apply_sandbox_profile("standard")
+    argv_std = build_bwrap_args(
+        bwrap_bin="/usr/bin/bwrap",
+        config=std,
+        prefix_path=pfx,
+        target_path=exe,
+        sandbox_home=pfx / "sandbox_home",
+        cwd=exe.parent,
+        runtime_dir=rt_dir,
+        env=host_env,
+    )
+    std_env = {argv_std[i + 1]: argv_std[i + 2] for i, tok in enumerate(argv_std) if tok == "--setenv"}
+    assert "AWS_SECRET_ACCESS_KEY" not in std_env
+    assert std_env["DISPLAY"] == ":0"
+    assert (str(xauth), str(xauth)) in [
+        (argv_std[i + 1], argv_std[i + 2]) for i, tok in enumerate(argv_std) if tok == "--ro-bind"
+    ]
+
+
+def test_downloads_and_localized_xdg_dirs_stage_single_file_only(tmp_path: Path):
+    fake_home = tmp_path / "home"
+    cfg = fake_home / ".config"
+    downloads_tr = fake_home / "İndirilenler"
+    cfg.mkdir(parents=True)
+    downloads_tr.mkdir(parents=True)
+    (cfg / "user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/İndirilenler"\n', encoding="utf-8")
+
+    setup = downloads_tr / "setup.exe"
+    setup.write_bytes(b"MZ")
+    (downloads_tr / "bank-statement.pdf").write_text("secret", encoding="utf-8")
+
+    pfx = tmp_path / "pfx"
+    pfx.mkdir()
+    env = {"HOME": str(fake_home), "XDG_CONFIG_HOME": str(cfg)}
+
+    res = resolve_wine_launch_target(
+        setup,
+        pfx,
+        disable_z_drive=True,
+        bwrap_mode=True,
+        create_stage_dirs=True,
+        env=env,
+    )
+    # Must bind ONLY the single setup.exe file, NOT the entire ~/İndirilenler folder
+    assert res.stage_ro_bind == (setup, pfx / "drive_c" / "ExdexStage" / "setup.exe")
+
+
+def test_prefix_symlink_escape_is_neutralized_in_staging_and_z_drive(tmp_path: Path):
+    host_secret = tmp_path / "host_secret"
+    host_secret.mkdir()
+    pfx = tmp_path / "pfx"
+    drive_c = pfx / "drive_c"
+    drive_c.mkdir(parents=True)
+
+    # Planted symlink ExdexStage -> host_secret must be unlinked, never followed
+    stage = drive_c / "ExdexStage"
+    stage.symlink_to(host_secret)
+    ext_exe = tmp_path / "app.exe"
+    ext_exe.write_bytes(b"MZ")
+
+    res = resolve_wine_launch_target(
+        ext_exe, pfx, disable_z_drive=True, bwrap_mode=False, create_stage_dirs=True
+    )
+    assert not stage.is_symlink() and stage.is_dir()
+    assert res.staged_copy == stage / "app.exe"
+    assert not (host_secret / "app.exe").exists()
+
+    # Planted symlink dosdevices -> host_secret must be unlinked safely
+    dos = pfx / "dosdevices"
+    dos.symlink_to(host_secret)
+    configure_z_drive(pfx, disable_z_drive=True)
+    assert not dos.is_symlink() and dos.is_dir()
+    assert not (host_secret / "c:").exists()

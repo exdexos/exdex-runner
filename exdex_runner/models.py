@@ -124,6 +124,8 @@ class SystemCapabilities:
     mangohud: str | None = None
     bwrap: str | None = None
     unshare: str | None = None
+    systemd_run: str | None = None
+    systemd_user_available: bool = False
     winetricks: str | None = None
     cabextract: str | None = None
     proton_paths: list[str] = field(default_factory=list)

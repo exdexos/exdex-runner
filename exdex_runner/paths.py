@@ -83,6 +83,13 @@ class ExdexPaths:
         return self.data_dir / "logs"
 
     @property
+    def state_dir(self) -> Path:
+        return self.data_dir / "state"
+
+    def app_state_dir(self, app_id: str) -> Path:
+        return self.state_dir / app_id
+
+    @property
     def tmp_prefixes_dir(self) -> Path:
         return self.cache_dir / "tmp-prefixes"
 
@@ -93,6 +100,7 @@ class ExdexPaths:
             self.prefixes_dir,
             self.icons_dir,
             self.logs_dir,
+            self.state_dir,
             self.tmp_prefixes_dir,
             self.applications_dir,
         ):

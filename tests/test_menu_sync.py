@@ -235,3 +235,17 @@ def test_windows_desktop_lnk_mirrors_shortcut_to_linux_desktop_and_cleans_up(tmp
     cleanup_app_artifacts(entry, paths)
     assert not menu_shortcut.exists()
     assert not linux_desktop_shortcut.exists()
+
+
+def test_windows_to_prefix_path_rejects_traversal_and_symlink_escapes(tmp_path: Path):
+    outside = tmp_path / "outside.exe"
+    outside.write_bytes(b"MZ")
+    prefix = tmp_path / "pfx"
+    drive_c = prefix / "drive_c"
+    drive_c.mkdir(parents=True)
+    (drive_c / "escape.exe").symlink_to(outside)
+
+    # Traversal via .. must be rejected
+    assert windows_to_prefix_path(r"C:\..\outside.exe", prefix) is None
+    # Symlink escaping prefix_path must be rejected
+    assert windows_to_prefix_path(r"C:\escape.exe", prefix) is None

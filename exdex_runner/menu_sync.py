@@ -14,6 +14,7 @@ from exdex_runner.integration import resolve_exdex_binary
 from exdex_runner.lnk_parser import parse_lnk
 from exdex_runner.models import AppEntry
 from exdex_runner.paths import ExdexPaths
+from exdex_runner.sandbox import is_safe_prefix_subpath
 
 _NOISE_NAME_RE = re.compile(
     r"(uninstall|unins\d*|readme|read me|help|manual|license|licence|website|homepage|changelog|release notes)",
@@ -90,8 +91,12 @@ def windows_to_prefix_path(win_path: str, prefix_path: Path) -> Path | None:
         return None
 
     rel_parts = [part for part in cleaned[2:].replace("\\", "/").split("/") if part]
+    if any(part == ".." for part in rel_parts):
+        return None
     current = root
     for part in rel_parts:
+        if part == ".":
+            continue
         direct = current / part
         if direct.exists():
             current = direct
@@ -105,6 +110,8 @@ def windows_to_prefix_path(win_path: str, prefix_path: Path) -> Path | None:
         if match is None:
             return None
         current = match
+    if not is_safe_prefix_subpath(current, prefix_path):
+        return None
     return current
 
 
@@ -144,9 +151,13 @@ def snapshot_prefix_lnks(prefix_path: Path) -> set[Path]:
     """Collect all ``.lnk`` files (case-insensitive) across Start Menu and Desktop locations."""
     found: set[Path] = set()
     for root in _prefix_shortcut_roots(prefix_path):
-        if root.is_dir():
+        if root.is_dir() and is_safe_prefix_subpath(root, prefix_path):
             for candidate in root.rglob("*"):
-                if candidate.is_file() and candidate.suffix.lower() == ".lnk":
+                if (
+                    candidate.is_file()
+                    and candidate.suffix.lower() == ".lnk"
+                    and is_safe_prefix_subpath(candidate, prefix_path)
+                ):
                     found.add(candidate)
     return found
 
@@ -326,13 +337,15 @@ def sync_prefix_shortcuts(
 def find_fallback_executables(prefix_path: Path) -> list[Path]:
     """Scan ``Program Files`` dirs inside *prefix_path* for candidate main executables."""
     drive_c = prefix_path / "drive_c"
+    if drive_c.is_symlink():
+        return []
     candidates: list[Path] = []
     for folder_name in ("Program Files", "Program Files (x86)", "ExdexApps"):
         root = drive_c / folder_name
-        if not root.is_dir():
+        if not root.is_dir() or not is_safe_prefix_subpath(root, prefix_path):
             continue
         for exe in sorted(root.rglob("*.exe")):
-            if not exe.is_file():
+            if not exe.is_file() or not is_safe_prefix_subpath(exe, prefix_path):
                 continue
             if _NOISE_NAME_RE.search(exe.stem):
                 continue
@@ -341,7 +354,7 @@ def find_fallback_executables(prefix_path: Path) -> list[Path]:
 
 
 def cleanup_app_artifacts(entry: AppEntry, paths: ExdexPaths) -> None:
-    """Idempotently remove all `.desktop` files, icons, logs, and prefix files owned by *entry*."""
+    """Idempotently remove all `.desktop` files, icons, logs, state, and prefix files owned by *entry*."""
     for desktop_str in list(entry.desktop_files):
         Path(desktop_str).unlink(missing_ok=True)
 
@@ -353,6 +366,10 @@ def cleanup_app_artifacts(entry: AppEntry, paths: ExdexPaths) -> None:
 
     log_file = paths.logs_dir / f"{entry.id}.log"
     log_file.unlink(missing_ok=True)
+
+    state_dir = paths.app_state_dir(entry.id)
+    if state_dir.exists():
+        shutil.rmtree(state_dir, ignore_errors=True)
 
     prefix = Path(entry.prefix_path)
     if prefix.exists():

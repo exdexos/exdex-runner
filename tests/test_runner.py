@@ -568,7 +568,10 @@ def test_umu_network_isolation_and_bypass_pressure_vessel(tmp_path: Path):
     assert spec_max.env["STEAM_COMPAT_DATA_PATH"] == str(pfx)
     assert "/usr/bin/umu-run" not in spec_max.argv
 
-    # Case 3: bypass_pressure_vessel=True without local Proton -> graceful fallback + warning
+    # Case 3: Maximum profile without local Proton -> fail closed with SandboxEnforcementError
+    import pytest
+    from exdex_runner.sandbox import SandboxEnforcementError
+
     caps_no_proton = SystemCapabilities(
         wine="/usr/bin/wine",
         umu_run="/usr/bin/umu-run",
@@ -576,6 +579,132 @@ def test_umu_network_isolation_and_bypass_pressure_vessel(tmp_path: Path):
         unshare="/usr/bin/unshare",
         proton_paths=[],
     )
-    spec_fb = build_launch_spec(e_max, exe, caps_no_proton)
+    with pytest.raises(SandboxEnforcementError):
+        build_launch_spec(e_max, exe, caps_no_proton)
+
+    # Case 4: Custom profile with bypass_pressure_vessel=True without local Proton -> graceful fallback + warning
+    cfg_custom_bypass = apply_sandbox_profile("custom")
+    cfg_custom_bypass.bypass_pressure_vessel = True
+    e_custom = AppEntry(
+        id="u3",
+        name="U3",
+        source_path=str(exe),
+        prefix_path=str(pfx),
+        runner="umu",
+        sandbox_config=cfg_custom_bypass.to_dict(),
+    )
+    spec_fb = build_launch_spec(e_custom, exe, caps_no_proton)
     assert "/usr/bin/umu-run" in spec_fb.argv
     assert any("pressure-vessel" in w.lower() for w in spec_fb.warnings)
+
+
+def test_maximum_wine_fails_closed_without_bwrap_and_applies_systemd_limits(tmp_path: Path):
+    import pytest
+    from exdex_runner.sandbox import SandboxEnforcementError, apply_sandbox_profile
+
+    pfx = tmp_path / "pfx"
+    exe = pfx / "drive_c" / "App.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+
+    entry = AppEntry(
+        id="m1",
+        name="MaxApp",
+        source_path=str(exe),
+        prefix_path=str(pfx),
+        runner="wine",
+        sandbox_config=apply_sandbox_profile("maximum").to_dict(),
+    )
+
+    # Missing bwrap in Maximum -> refuses to launch unsandboxed
+    with pytest.raises(SandboxEnforcementError):
+        build_launch_spec(entry, exe, SystemCapabilities(wine="/usr/bin/wine", bwrap=None))
+
+    # With bwrap + systemd-run user scope -> wraps in systemd-run --user --scope
+    caps_sd = SystemCapabilities(
+        wine="/usr/bin/wine",
+        bwrap="/usr/bin/bwrap",
+        systemd_run="/usr/bin/systemd-run",
+        systemd_user_available=True,
+    )
+    spec = build_launch_spec(entry, exe, caps_sd)
+    assert spec.argv[:4] == ["/usr/bin/systemd-run", "--user", "--scope", "--quiet"]
+    assert "TasksMax=512" in spec.argv
+    assert "MemoryMax=85%" in spec.argv
+    assert "/usr/bin/bwrap" in spec.argv
+    assert spec.argv.index("/usr/bin/systemd-run") < spec.argv.index("/usr/bin/bwrap")
+
+
+def test_ensure_wine_prefix_initialized_runs_inside_bwrap_and_uses_host_state_dir(monkeypatch, tmp_path: Path):
+    from exdex_runner.runner import _ensure_wine_prefix_initialized
+    from exdex_runner.sandbox import apply_sandbox_profile
+
+    pfx = tmp_path / "pfx"
+    (pfx / "drive_c" / "windows" / "system32").mkdir(parents=True)
+    state_dir = tmp_path / "state" / "app-1"
+
+    # Malware tampering with a marker inside the writable prefix must have no effect
+    (pfx / ".exdex-winver").write_text("win7\n", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr("exdex_runner.runner.subprocess.run", fake_run)
+    monkeypatch.setattr("exdex_runner.runner._resolve_wine_sibling_tool", lambda _wb, tool: f"/usr/bin/{tool}")
+
+    entry = AppEntry(
+        id="app-1",
+        name="App",
+        source_path=str(pfx / "drive_c" / "App.exe"),
+        prefix_path=str(pfx),
+        windows_version="win10",
+        sandbox_config=apply_sandbox_profile("maximum").to_dict(),
+    )
+    caps = SystemCapabilities(wine="/usr/bin/wine", bwrap="/usr/bin/bwrap")
+
+    _ensure_wine_prefix_initialized(pfx, entry, caps, state_dir=state_dir)
+    assert len(calls) == 1
+    assert calls[0][0] == "/usr/bin/bwrap"
+    assert "--unshare-net" in calls[0]
+    assert "--clearenv" in calls[0]
+    assert "/usr/bin/winecfg" in calls[0]
+    assert (state_dir / ".exdex-winver").read_text(encoding="utf-8").strip() == "win10"
+
+    # Second launch does NOT re-run winecfg even if malware deletes/modifies pfx/.exdex-winver
+    (pfx / ".exdex-winver").write_text("tampered\n", encoding="utf-8")
+    _ensure_wine_prefix_initialized(pfx, entry, caps, state_dir=state_dir)
+    assert len(calls) == 1
+
+
+def test_run_prefix_tool_sandboxes_winecfg_and_winetricks_and_fails_closed_in_maximum(monkeypatch, tmp_path: Path):
+    import pytest
+    from exdex_runner.runner import run_prefix_tool
+    from exdex_runner.sandbox import SandboxEnforcementError, apply_sandbox_profile
+
+    captured: list[list[str]] = []
+    monkeypatch.setattr("exdex_runner.runner.subprocess.Popen", lambda cmd, **kw: captured.append(list(cmd)) or MagicMock())
+    monkeypatch.setattr("exdex_runner.runner._resolve_wine_sibling_tool", lambda _wb, tool: f"/usr/bin/{tool}")
+
+    pfx = tmp_path / "pfx"
+    pfx.mkdir()
+    entry = AppEntry(
+        id="m1",
+        name="M1",
+        source_path=str(pfx / "drive_c" / "a.exe"),
+        prefix_path=str(pfx),
+        sandbox_config=apply_sandbox_profile("maximum").to_dict(),
+    )
+    caps_bwrap = SystemCapabilities(wine="/usr/bin/wine", bwrap="/usr/bin/bwrap", winetricks="/usr/bin/winetricks")
+    run_prefix_tool(entry, "winecfg", caps_bwrap)
+    run_prefix_tool(entry, "winetricks", caps_bwrap)
+    assert captured[0][0] == "/usr/bin/bwrap" and "--unshare-net" in captured[0] and "/usr/bin/winecfg" in captured[0]
+    assert captured[1][0] == "/usr/bin/bwrap" and "--unshare-net" in captured[1] and "/usr/bin/winetricks" in captured[1]
+
+    caps_no_bwrap = SystemCapabilities(wine="/usr/bin/wine", bwrap=None, winetricks="/usr/bin/winetricks")
+    with pytest.raises(SandboxEnforcementError):
+        run_prefix_tool(entry, "winecfg", caps_no_bwrap)
+    with pytest.raises(SandboxEnforcementError):
+        run_prefix_tool(entry, "winetricks", caps_no_bwrap)

@@ -67,6 +67,8 @@ class SandboxSettingsWidget(QWidget):
         self.private_tmp_check = QCheckBox(t("sandbox.private_tmp"), self.system_group)
         self.isolate_ipc_check = QCheckBox(t("sandbox.isolate_ipc"), self.system_group)
         self.minimal_dev_check = QCheckBox(t("sandbox.minimal_dev"), self.system_group)
+        self.limit_resources_check = QCheckBox(t("sandbox.limit_resources"), self.system_group)
+        self.limit_resources_check.setToolTip(t("sandbox.tooltip_limit_resources"))
         for chk in (
             self.allow_network_check,
             self.disable_z_check,
@@ -75,6 +77,7 @@ class SandboxSettingsWidget(QWidget):
             self.private_tmp_check,
             self.isolate_ipc_check,
             self.minimal_dev_check,
+            self.limit_resources_check,
         ):
             chk.toggled.connect(self._mark_custom)
             sys_lay.addWidget(chk)
@@ -87,12 +90,16 @@ class SandboxSettingsWidget(QWidget):
         display_lbl.setWordWrap(True)
         hw_lay.addWidget(display_lbl)
 
+        self.allow_x11_check = QCheckBox(t("sandbox.allow_x11"), self.hw_group)
+        self.allow_x11_check.setToolTip(t("sandbox.tooltip_x11"))
         self.allow_gpu_check = QCheckBox(t("sandbox.allow_gpu"), self.hw_group)
         self.allow_audio_check = QCheckBox(t("sandbox.allow_audio"), self.hw_group)
+        self.allow_audio_check.setToolTip(t("sandbox.tooltip_audio"))
         self.allow_input_check = QCheckBox(t("sandbox.allow_input"), self.hw_group)
         self.allow_input_check.setToolTip(t("sandbox.tooltip_input"))
         self.allow_webcam_check = QCheckBox(t("sandbox.allow_webcam_usb"), self.hw_group)
         for chk in (
+            self.allow_x11_check,
             self.allow_gpu_check,
             self.allow_audio_check,
             self.allow_input_check,
@@ -236,7 +243,9 @@ class SandboxSettingsWidget(QWidget):
             self.private_tmp_check.setChecked(cfg.private_tmp)
             self.isolate_ipc_check.setChecked(cfg.isolate_ipc)
             self.minimal_dev_check.setChecked(cfg.minimal_dev)
+            self.limit_resources_check.setChecked(cfg.limit_resources)
 
+            self.allow_x11_check.setChecked(cfg.allow_x11)
             self.allow_gpu_check.setChecked(cfg.allow_gpu)
             self.allow_audio_check.setChecked(cfg.allow_audio)
             self.allow_input_check.setChecked(cfg.allow_input_devices)
@@ -274,12 +283,14 @@ class SandboxSettingsWidget(QWidget):
             allow_network=self.allow_network_check.isChecked(),
             allow_gpu=self.allow_gpu_check.isChecked(),
             allow_audio=self.allow_audio_check.isChecked(),
+            allow_x11=self.allow_x11_check.isChecked(),
             allow_input_devices=self.allow_input_check.isChecked(),
             allow_webcam_usb=self.allow_webcam_check.isChecked(),
             private_tmp=self.private_tmp_check.isChecked(),
             isolate_namespaces=self.isolate_ns_check.isChecked(),
             isolate_ipc=self.isolate_ipc_check.isChecked(),
             minimal_dev=self.minimal_dev_check.isChecked(),
+            limit_resources=self.limit_resources_check.isChecked(),
             bypass_pressure_vessel=self.bypass_pv_check.isChecked(),
             shared_user_dirs=user_dirs,
             shared_paths=shares,

@@ -15,6 +15,7 @@ from typing import Any
 
 import pefile
 
+from exdex_runner.i18n import t
 from exdex_runner.integration import harden_prefix_user_dirs
 from exdex_runner.models import AppEntry, SystemCapabilities
 from exdex_runner.paths import ExdexPaths
@@ -24,6 +25,15 @@ from exdex_runner.runner import (
     _prepare_prefix_dirs,
     _resolve_wine_sibling_tool,
     _wait_for_wineserver,
+    build_launch_spec,
+    build_sandboxed_helper_command,
+)
+from exdex_runner.sandbox import (
+    SandboxEnforcementError,
+    apply_pressure_vessel_sandbox,
+    configure_z_drive,
+    is_strict_sandbox,
+    resolve_wine_launch_target,
 )
 
 
@@ -723,45 +733,60 @@ def analyze_app_log(log_path: Path, max_bytes: int = 524_288) -> list[DetectedDe
     return analyze_wine_log(text)
 
 
-def read_prefix_installed_deps(prefix_path: Path) -> set[str]:
-    """Return dependency IDs/verbs recorded as installed in *prefix_path*.
+def read_prefix_installed_deps(
+    prefix_path: Path,
+    state_dir: Path | None = None,
+) -> set[str]:
+    """Return dependency IDs/verbs recorded as installed for *prefix_path*.
 
     Deliberately does NOT check raw file existence in ``drive_c/windows/system32``
     because Wine populates ``system32`` with builtin stub DLLs on prefix init.
     """
     installed: set[str] = set()
-    if not prefix_path.is_dir():
-        return installed
+    markers: list[Path] = []
+    if state_dir is not None:
+        markers.append(state_dir / "deps.json")
+    if prefix_path.is_dir():
+        markers.append(prefix_path / ".exdex-deps.json")
 
-    marker = prefix_path / ".exdex-deps.json"
-    if marker.is_file():
-        try:
-            data = json.loads(marker.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                installed.update(str(x).strip().lower() for x in data if x)
-            elif isinstance(data, dict) and isinstance(data.get("installed"), list):
-                installed.update(str(x).strip().lower() for x in data["installed"] if x)
-        except (OSError, json.JSONDecodeError):
-            pass
+    for marker in markers:
+        if marker.is_file():
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    installed.update(str(x).strip().lower() for x in data if x)
+                elif isinstance(data, dict) and isinstance(data.get("installed"), list):
+                    installed.update(str(x).strip().lower() for x in data["installed"] if x)
+            except (OSError, json.JSONDecodeError):
+                pass
 
-    wt_log = prefix_path / "winetricks.log"
-    if wt_log.is_file():
-        try:
-            for line in wt_log.read_text(encoding="utf-8", errors="ignore").splitlines():
-                verb = line.strip().lower()
-                if verb:
-                    installed.add(verb)
-        except OSError:
-            pass
+    if prefix_path.is_dir():
+        wt_log = prefix_path / "winetricks.log"
+        if wt_log.is_file():
+            try:
+                for line in wt_log.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    verb = line.strip().lower()
+                    if verb:
+                        installed.add(verb)
+            except OSError:
+                pass
 
     return installed
 
 
-def _record_prefix_installed_dep(prefix_path: Path, spec_id: str) -> None:
-    prefix_path.mkdir(parents=True, exist_ok=True)
-    existing = read_prefix_installed_deps(prefix_path)
+def _record_prefix_installed_dep(
+    prefix_path: Path,
+    spec_id: str,
+    state_dir: Path | None = None,
+) -> None:
+    existing = read_prefix_installed_deps(prefix_path, state_dir=state_dir)
     existing.add(spec_id.lower())
-    marker = prefix_path / ".exdex-deps.json"
+    if state_dir is not None:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        marker = state_dir / "deps.json"
+    else:
+        prefix_path.mkdir(parents=True, exist_ok=True)
+        marker = prefix_path / ".exdex-deps.json"
     marker.write_text(
         json.dumps({"installed": sorted(existing)}, indent=2) + "\n",
         encoding="utf-8",
@@ -772,10 +797,15 @@ def resolve_dependency_statuses(
     detected: list[DetectedDependency],
     entry: AppEntry,
     effective_runner: str,
+    state_dir: Path | None = None,
 ) -> list[DetectedDependency]:
     """Resolve final status of each detected dependency against *entry* and its prefix."""
     prefix_path = Path(entry.prefix_path) if entry.prefix_path else Path("")
-    prefix_installed = read_prefix_installed_deps(prefix_path) if entry.prefix_path else set()
+    prefix_installed = (
+        read_prefix_installed_deps(prefix_path, state_dir=state_dir)
+        if entry.prefix_path
+        else set()
+    )
     tracked = {d.lower() for d in entry.installed_deps} | prefix_installed
 
     resolved: list[DetectedDependency] = []
@@ -808,6 +838,7 @@ def merge_and_resolve_dependencies(
     log_deps: list[DetectedDependency],
     entry: AppEntry,
     effective_runner: str,
+    state_dir: Path | None = None,
 ) -> list[DetectedDependency]:
     """Merge static scan findings with Wine log findings (allowing log escalation) and resolve statuses."""
     merged: dict[str, DetectedDependency] = {d.spec_id: d for d in static_deps}
@@ -826,7 +857,7 @@ def merge_and_resolve_dependencies(
 
     tier_order = {"safe": 0, "heavy": 1, "advisory": 2}
     ordered = sorted(merged.values(), key=lambda d: (tier_order.get(d.tier, 9), d.name.lower()))
-    return resolve_dependency_statuses(ordered, entry, effective_runner)
+    return resolve_dependency_statuses(ordered, entry, effective_runner, state_dir=state_dir)
 
 
 def resolve_proton_wine_binaries(proton_path: str | Path) -> tuple[str | None, str | None]:
@@ -900,34 +931,53 @@ def _run_bundled_installer(
     log_handle: Any,
     log_callback: Callable[[str], None] | None = None,
 ) -> int:
+    prefix_path = Path(entry.prefix_path)
+    sandbox_cfg = entry.resolved_sandbox_config()
     effective_runner = "wine" if (entry.runner == "umu" and not capabilities.umu_run) else entry.runner
-    env = dict(os.environ)
-    env["WINEPREFIX"] = entry.prefix_path
-    env["WINEARCH"] = "win64" if effective_runner == "umu" else entry.wine_arch
-    env["WINEDLLOVERRIDES"] = _format_dll_overrides(entry.dll_overrides)
     silent_args = _bundled_installer_args(installer_path, spec.id)
 
-    if effective_runner == "umu" and capabilities.umu_run:
-        discovered = capabilities.resolved_proton_runtimes()
-        proton_path = entry.proton_path or (discovered[0].path if discovered else None)
-        if proton_path:
-            env["PROTONPATH"] = proton_path
-        env.setdefault("GAMEID", "0")
-        cmd = [capabilities.umu_run, str(installer_path), *silent_args]
-    else:
-        wine_bin = entry.wine_binary or capabilities.wine or "wine"
-        cmd = [wine_bin, str(installer_path), *silent_args]
+    configure_z_drive(prefix_path, sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive)
+    if sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive:
+        use_bwrap = (effective_runner == "wine" and bool(capabilities.bwrap)) or (
+            effective_runner == "umu" and sandbox_cfg.bypass_pressure_vessel and bool(capabilities.bwrap)
+        )
+        rt_str = os.environ.get("XDG_RUNTIME_DIR")
+        resolve_wine_launch_target(
+            target_path=installer_path,
+            prefix_path=prefix_path,
+            disable_z_drive=True,
+            bwrap_mode=use_bwrap,
+            create_stage_dirs=True,
+            runtime_dir=Path(rt_str) if rt_str else None,
+            env=os.environ,
+        )
 
-    header = f"[ExdexOS deps] Running bundled installer: {' '.join(cmd)}\n"
+    installer_entry = replace(
+        entry,
+        extra_args=silent_args,
+        gamescope=False,
+        gamemode=False,
+        mangohud=False,
+        virtual_desktop=None,
+    )
+    launch_spec = build_launch_spec(
+        entry=installer_entry,
+        target_path=installer_path,
+        capabilities=capabilities,
+        is_msi=False,
+        die_with_parent=True,
+    )
+
+    header = f"[ExdexOS deps] Running bundled installer: {' '.join(launch_spec.argv)}\n"
     log_handle.write(header)
     log_handle.flush()
     if log_callback:
         log_callback(header)
 
     proc = subprocess.run(
-        cmd,
-        env=env,
-        cwd=str(installer_path.parent),
+        launch_spec.argv,
+        env=launch_spec.env,
+        cwd=str(installer_path.parent) if installer_path.parent.exists() else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -939,32 +989,86 @@ def _run_bundled_installer(
         log_handle.flush()
         if log_callback:
             log_callback(proc.stdout)
-    if effective_runner == "wine":
-        _wait_for_wineserver(Path(entry.prefix_path), env, wine_binary=entry.wine_binary)
+    used_isolated_bwrap = (
+        sandbox_cfg.is_enabled
+        and bool(capabilities.bwrap)
+        and (sandbox_cfg.private_tmp or sandbox_cfg.isolate_namespaces)
+    )
+    if launch_spec.effective_runner == "wine" and not used_isolated_bwrap:
+        _wait_for_wineserver(prefix_path, launch_spec.env, wine_binary=entry.wine_binary)
     return int(proc.returncode)
 
 
 def _ensure_prefix_ready_for_deps(
     entry: AppEntry,
     capabilities: SystemCapabilities,
+    state_dir: Path | None = None,
 ) -> None:
     prefix_path = Path(entry.prefix_path)
-    _prepare_prefix_dirs(prefix_path, entry.sandbox_enabled)
+    sandbox_cfg = entry.resolved_sandbox_config()
+    _prepare_prefix_dirs(prefix_path, sandbox_cfg.is_enabled and sandbox_cfg.isolate_home)
     effective_runner = "wine" if (entry.runner == "umu" and not capabilities.umu_run) else entry.runner
     if effective_runner == "wine":
-        _ensure_wine_prefix_initialized(prefix_path, entry, capabilities)
+        _ensure_wine_prefix_initialized(prefix_path, entry, capabilities, state_dir=state_dir)
     else:
         sys32 = prefix_path / "drive_c" / "windows" / "system32"
         if not sys32.is_dir() and capabilities.umu_run:
+            discovered = capabilities.resolved_proton_runtimes()
+            proton_path = entry.proton_path or (discovered[0].path if discovered else None)
+            proton_script = Path(proton_path) / "proton" if proton_path else None
+            sandbox_home = prefix_path / "sandbox_home"
+            strict = is_strict_sandbox(sandbox_cfg)
+
+            if sandbox_cfg.is_enabled and sandbox_cfg.bypass_pressure_vessel:
+                if not capabilities.bwrap:
+                    if strict:
+                        raise SandboxEnforcementError(t("sandbox.error_bwrap_missing"))
+                elif proton_script is not None and proton_script.is_file() and proton_path is not None:
+                    cmd, env = build_sandboxed_helper_command(
+                        entry,
+                        [str(proton_script), "run", "wineboot", "-u"],
+                        capabilities,
+                        allow_network=False,
+                        extra_ro_roots=(Path(proton_path),),
+                        env_overrides={
+                            "PROTONPATH": proton_path,
+                            "STEAM_COMPAT_DATA_PATH": str(prefix_path),
+                            "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(sandbox_home / ".steam"),
+                        },
+                        die_with_parent=True,
+                    )
+                    subprocess.run(cmd, env=env, check=False, capture_output=True)
+                    return
+                elif strict:
+                    raise SandboxEnforcementError(t("sandbox.error_proton_missing_maximum"))
+
             env = dict(os.environ)
+            host_home = Path(env.get("HOME") or Path.home())
             env["WINEPREFIX"] = str(prefix_path)
             env["WINEARCH"] = "win64"
             env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
-            discovered = capabilities.resolved_proton_runtimes()
-            proton_path = entry.proton_path or (discovered[0].path if discovered else None)
             if proton_path:
                 env["PROTONPATH"] = proton_path
-            subprocess.run([capabilities.umu_run, "wineboot", "-u"], env=env, check=False, capture_output=True)
+            cmd = [capabilities.umu_run, "wineboot", "-u"]
+            if sandbox_cfg.is_enabled:
+                sandbox_home.mkdir(parents=True, exist_ok=True)
+                env.setdefault("XDG_DATA_HOME", str(host_home / ".local" / "share"))
+                env.setdefault("XDG_CACHE_HOME", str(host_home / ".cache"))
+                apply_pressure_vessel_sandbox(env, sandbox_cfg, sandbox_home, env_source=env)
+                if not sandbox_cfg.allow_network:
+                    if capabilities.unshare:
+                        env["UMU_RUNTIME_UPDATE"] = "0"
+                        cmd = [
+                            capabilities.unshare,
+                            "--user",
+                            "--map-current-user",
+                            "--net",
+                            "--",
+                            *cmd,
+                        ]
+                    elif strict:
+                        raise SandboxEnforcementError(t("sandbox.error_unshare_missing_maximum"))
+            subprocess.run(cmd, env=env, check=False, capture_output=True)
 
 
 def install_dependency(
@@ -997,42 +1101,92 @@ def install_dependency(
     paths.ensure_dirs()
     log_path = paths.logs_dir / f"{entry.id}-deps.log"
     prefix_path = Path(entry.prefix_path)
+    state_dir = paths.app_state_dir(entry.id)
+    sandbox_cfg = entry.resolved_sandbox_config()
+    strict_sandbox = is_strict_sandbox(sandbox_cfg)
 
-    _ensure_prefix_ready_for_deps(entry, capabilities)
+    try:
+        _ensure_prefix_ready_for_deps(entry, capabilities, state_dir=state_dir)
+    except SandboxEnforcementError as exc:
+        return DependencyInstallResult(
+            spec_id=spec.id,
+            success=False,
+            method="skipped",
+            returncode=1,
+            log_path=str(log_path),
+            error=str(exc),
+        )
 
     try:
         with log_path.open("a", encoding="utf-8", errors="replace") as log_handle:
-            # 1. Try bundled offline redistributable first if preferred and present
+            # 1. Try bundled offline redistributable first if preferred, present, and NOT in Maximum lockdown
             if prefer_bundled and dep.bundled_installer_path:
                 bundled = Path(dep.bundled_installer_path)
                 if bundled.is_file():
-                    rc = _run_bundled_installer(
-                        bundled, spec, entry, capabilities, log_handle, log_callback=log_callback
-                    )
-                    if rc in (0, 3010):
-                        _record_prefix_installed_dep(prefix_path, spec.id)
-                        if entry.sandbox_enabled:
-                            harden_prefix_user_dirs(prefix_path)
-                        return DependencyInstallResult(
-                            spec_id=spec.id,
-                            success=True,
-                            method="bundled_installer",
-                            returncode=rc,
-                            log_path=str(log_path),
+                    if strict_sandbox:
+                        skip_msg = (
+                            "[ExdexOS deps] Skipping untrusted bundled installer in Maximum sandbox profile.\n"
                         )
-                    fallback_msg = (
-                        f"[ExdexOS deps] Bundled installer exited with {rc}; "
-                        f"falling back to winetricks.\n"
-                    )
-                    log_handle.write(fallback_msg)
-                    log_handle.flush()
-                    if log_callback:
-                        log_callback(fallback_msg)
+                        log_handle.write(skip_msg)
+                        log_handle.flush()
+                        if log_callback:
+                            log_callback(skip_msg)
+                    else:
+                        rc = _run_bundled_installer(
+                            bundled, spec, entry, capabilities, log_handle, log_callback=log_callback
+                        )
+                        if rc in (0, 3010):
+                            _record_prefix_installed_dep(prefix_path, spec.id, state_dir=state_dir)
+                            if sandbox_cfg.is_enabled:
+                                harden_prefix_user_dirs(prefix_path)
+                            return DependencyInstallResult(
+                                spec_id=spec.id,
+                                success=True,
+                                method="bundled_installer",
+                                returncode=rc,
+                                log_path=str(log_path),
+                            )
+                        fallback_msg = (
+                            f"[ExdexOS deps] Bundled installer exited with {rc}; "
+                            f"falling back to winetricks.\n"
+                        )
+                        log_handle.write(fallback_msg)
+                        log_handle.flush()
+                        if log_callback:
+                            log_callback(fallback_msg)
 
-            # 2. Fall back to winetricks -q <verb>
+            # 2. Fall back to winetricks -q <verb> (sandboxed when sandbox is enabled)
             try:
                 cmd, env = build_winetricks_command(spec, entry, capabilities)
-            except (FileNotFoundError, RuntimeError, ValueError) as exc:
+                if sandbox_cfg.is_enabled:
+                    extra_ro: list[Path] = []
+                    extra_rw: list[Path] = []
+                    env_overrides: dict[str, str] = {}
+                    for k in ("WINE", "WINESERVER"):
+                        if k in env:
+                            env_overrides[k] = env[k]
+                    if entry.runner == "umu":
+                        discovered = capabilities.resolved_proton_runtimes()
+                        proton_path = entry.proton_path or (
+                            discovered[0].path if discovered else None
+                        )
+                        if proton_path:
+                            extra_ro.append(Path(proton_path))
+                    w_cache = Path(os.environ.get("HOME") or Path.home()) / ".cache" / "winetricks"
+                    w_cache.mkdir(parents=True, exist_ok=True)
+                    extra_rw.append(w_cache)
+                    env_overrides["W_CACHE"] = str(w_cache)
+                    cmd, env = build_sandboxed_helper_command(
+                        entry,
+                        cmd,
+                        capabilities,
+                        allow_network=sandbox_cfg.allow_network,
+                        extra_ro_roots=extra_ro,
+                        extra_rw_roots=extra_rw,
+                        env_overrides=env_overrides,
+                        die_with_parent=True,
+                    )
+            except (FileNotFoundError, RuntimeError, ValueError, SandboxEnforcementError) as exc:
                 return DependencyInstallResult(
                     spec_id=spec.id,
                     success=False,
@@ -1063,11 +1217,11 @@ def install_dependency(
                 if log_callback:
                     log_callback(proc.stdout)
 
-            if entry.sandbox_enabled:
+            if sandbox_cfg.is_enabled:
                 harden_prefix_user_dirs(prefix_path)
 
             if proc.returncode == 0:
-                _record_prefix_installed_dep(prefix_path, spec.id)
+                _record_prefix_installed_dep(prefix_path, spec.id, state_dir=state_dir)
                 return DependencyInstallResult(
                     spec_id=spec.id,
                     success=True,
@@ -1083,7 +1237,7 @@ def install_dependency(
                 log_path=str(log_path),
                 error=f"winetricks exited with code {proc.returncode}",
             )
-    except OSError as exc:
+    except (OSError, SandboxEnforcementError) as exc:
         return DependencyInstallResult(
             spec_id=spec.id,
             success=False,

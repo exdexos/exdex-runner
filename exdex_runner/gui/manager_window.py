@@ -57,6 +57,7 @@ from exdex_runner.paths import ExdexPaths
 from exdex_runner.profiles import PROFILE_NAMES, apply_profile
 from exdex_runner.registry import AppRegistry
 from exdex_runner.runner import build_launch_spec, launch_app
+from exdex_runner.sandbox import SandboxEnforcementError
 
 
 class _TaskWorker(QThread):
@@ -480,16 +481,16 @@ class ManagerWindow(QMainWindow):
                 t("manager.missing_exe_text", path=target),
             )
             return
-        spec = build_launch_spec(app, target, self.capabilities)
-        if spec.needs_proton_download:
-            choice = confirm_proton_download(self)
-            if choice == "cancel":
-                return
-            if choice == "fallback_wine":
-                app = replace(app, runner="wine")
         try:
+            spec = build_launch_spec(app, target, self.capabilities)
+            if spec.needs_proton_download:
+                choice = confirm_proton_download(self)
+                if choice == "cancel":
+                    return
+                if choice == "fallback_wine":
+                    app = replace(app, runner="wine")
             launch_app(app, target, self.paths, self.capabilities, wait=False)
-        except OSError as exc:
+        except (OSError, SandboxEnforcementError) as exc:
             QMessageBox.critical(self, t("settings.launch_failed_title"), str(exc))
 
     def _on_edit_settings(self) -> None:
@@ -526,7 +527,11 @@ class ManagerWindow(QMainWindow):
             )
             return
         is_msi = inspection.file_type == "msi" or target.suffix.lower() == ".msi"
-        spec = build_launch_spec(app, target, self.capabilities, is_msi=is_msi)
+        try:
+            spec = build_launch_spec(app, target, self.capabilities, is_msi=is_msi)
+        except SandboxEnforcementError as exc:
+            QMessageBox.critical(self, t("settings.launch_failed_title"), str(exc))
+            return
         run_entry = app
         if spec.needs_proton_download:
             choice = confirm_proton_download(self)
@@ -562,7 +567,13 @@ class ManagerWindow(QMainWindow):
             else []
         )
         log_deps = analyze_app_log(self.paths.logs_dir / f"{app.id}.log")
-        resolved = merge_and_resolve_dependencies(static_deps, log_deps, app, effective_runner)
+        resolved = merge_and_resolve_dependencies(
+            static_deps,
+            log_deps,
+            app,
+            effective_runner,
+            state_dir=self.paths.app_state_dir(app.id),
+        )
         settings = self.registry.load_settings()
         dlg = DependenciesDialog(
             entry=app,

@@ -10,6 +10,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
+from exdex_runner.i18n import t
 from exdex_runner.models import (
     GpuDevice,
     RuntimeInstallation,
@@ -18,6 +19,13 @@ from exdex_runner.models import (
     infer_wine_name,
 )
 from exdex_runner.paths import ExdexPaths
+from exdex_runner.sandbox import (
+    SandboxConfig,
+    SandboxEnforcementError,
+    build_bwrap_args,
+    is_safe_prefix_subpath,
+    is_strict_sandbox,
+)
 
 WINDOWS_MIME_TYPES: tuple[str, ...] = (
     "application/x-msdownload",
@@ -395,6 +403,11 @@ def detect_capabilities(
             "/usr/local/share/vulkan/implicit_layer.d/VkLayer_hdr_wsi.json",
         )
     )
+    systemd_run = shutil.which("systemd-run")
+    rt_str = source_env.get("XDG_RUNTIME_DIR", "").strip()
+    systemd_user_available = bool(
+        systemd_run and rt_str and (Path(rt_str) / "systemd" / "private").exists()
+    )
     return SystemCapabilities(
         wine=wine_bin,
         umu_run=shutil.which("umu-run"),
@@ -403,6 +416,8 @@ def detect_capabilities(
         mangohud=shutil.which("mangohud"),
         bwrap=shutil.which("bwrap"),
         unshare=shutil.which("unshare"),
+        systemd_run=systemd_run,
+        systemd_user_available=systemd_user_available,
         winetricks=shutil.which("winetricks"),
         cabextract=shutil.which("cabextract"),
         proton_paths=proton_dirs,
@@ -436,8 +451,13 @@ def detect_capabilities(
 
 def harden_prefix_user_dirs(prefix_path: Path) -> None:
     """Replace Wine's default ``$HOME`` folder symlinks with prefix-local real directories."""
-    users_root = prefix_path / "drive_c" / "users"
-    if not users_root.is_dir():
+    drive_c = prefix_path / "drive_c"
+    if drive_c.is_symlink():
+        return
+    users_root = drive_c / "users"
+    if users_root.is_symlink() or not users_root.is_dir():
+        return
+    if not is_safe_prefix_subpath(users_root, prefix_path):
         return
     for user_dir in users_root.iterdir():
         if not user_dir.is_dir() or user_dir.is_symlink():
@@ -447,6 +467,12 @@ def harden_prefix_user_dirs(prefix_path: Path) -> None:
             if target.is_symlink():
                 target.unlink()
                 target.mkdir(parents=True, exist_ok=True)
+
+
+def _is_safe_wine_system_dir(folder: Path, prefix_path: Path) -> bool:
+    if folder.is_symlink() or not folder.is_dir():
+        return False
+    return is_safe_prefix_subpath(folder, prefix_path)
 
 
 def _install_dll_set(
@@ -459,6 +485,8 @@ def _install_dll_set(
     syswow64 = prefix_path / "drive_c" / "windows" / "syswow64"
     x64_dir = src_root / "x64"
     x32_dir = src_root / "x32" if (src_root / "x32").is_dir() else src_root / "x86"
+    sys32_ok = _is_safe_wine_system_dir(sys32, prefix_path)
+    syswow64_ok = _is_safe_wine_system_dir(syswow64, prefix_path)
 
     overrides: dict[str, str] = {}
     for dll in dlls:
@@ -466,20 +494,20 @@ def _install_dll_set(
         installed_any = False
         if wine_arch == "win32":
             # In a 32-bit prefix, system32 holds 32-bit DLLs
-            if x32_dir.is_dir() and (x32_dir / dll).is_file() and sys32.is_dir():
+            if x32_dir.is_dir() and (x32_dir / dll).is_file() and sys32_ok:
                 dest = sys32 / dll
                 if dest.exists() or dest.is_symlink():
                     dest.unlink()
                 shutil.copy2(x32_dir / dll, dest)
                 installed_any = True
         else:
-            if x64_dir.is_dir() and (x64_dir / dll).is_file() and sys32.is_dir():
+            if x64_dir.is_dir() and (x64_dir / dll).is_file() and sys32_ok:
                 dest = sys32 / dll
                 if dest.exists() or dest.is_symlink():
                     dest.unlink()
                 shutil.copy2(x64_dir / dll, dest)
                 installed_any = True
-            if x32_dir.is_dir() and (x32_dir / dll).is_file() and syswow64.is_dir():
+            if x32_dir.is_dir() and (x32_dir / dll).is_file() and syswow64_ok:
                 dest = syswow64 / dll
                 if dest.exists() or dest.is_symlink():
                     dest.unlink()
@@ -494,7 +522,7 @@ def _remove_dll_set(prefix_path: Path, dlls: tuple[str, ...]) -> bool:
     removed = False
     for sub in ("system32", "syswow64"):
         folder = prefix_path / "drive_c" / "windows" / sub
-        if not folder.is_dir():
+        if not _is_safe_wine_system_dir(folder, prefix_path):
             continue
         for dll in dlls:
             target = folder / dll
@@ -510,11 +538,14 @@ def configure_wine_dxvk(
     enable_vkd3d: bool,
     capabilities: SystemCapabilities,
     wine_arch: str = "win64",
+    state_dir: Path | None = None,
+    sandbox_cfg: SandboxConfig | None = None,
 ) -> dict[str, str]:
     """Install or revert system DXVK/VKD3D DLLs in a plain Wine prefix."""
     overrides: dict[str, str] = {}
-    dxvk_marker = prefix_path / ".exdex-dxvk"
-    vkd3d_marker = prefix_path / ".exdex-vkd3d"
+    marker_root = state_dir if state_dir is not None else prefix_path
+    dxvk_marker = marker_root / ".exdex-dxvk"
+    vkd3d_marker = marker_root / ".exdex-vkd3d"
     needs_wineboot_restore = False
 
     if enable_dxvk and capabilities.dxvk_dir:
@@ -523,6 +554,7 @@ def configure_wine_dxvk(
         )
         overrides.update(installed)
         if installed:
+            marker_root.mkdir(parents=True, exist_ok=True)
             dxvk_marker.write_text("installed\n", encoding="utf-8")
     elif not enable_dxvk and dxvk_marker.exists():
         if _remove_dll_set(prefix_path, _DXVK_DLLS):
@@ -535,6 +567,7 @@ def configure_wine_dxvk(
         )
         overrides.update(installed)
         if installed:
+            marker_root.mkdir(parents=True, exist_ok=True)
             vkd3d_marker.write_text("installed\n", encoding="utf-8")
     elif not enable_vkd3d and vkd3d_marker.exists():
         if _remove_dll_set(prefix_path, _VKD3D_DLLS):
@@ -544,12 +577,40 @@ def configure_wine_dxvk(
     if needs_wineboot_restore:
         wineboot = shutil.which("wineboot")
         if wineboot and prefix_path.is_dir():
-            env = {
-                "WINEPREFIX": str(prefix_path),
-                "WINEARCH": wine_arch,
-                "WINEDLLOVERRIDES": "winemenubuilder.exe=d",
-            }
-            subprocess.run([wineboot, "-u"], env=env, check=False, capture_output=True)
+            env = dict(os.environ)
+            env["WINEPREFIX"] = str(prefix_path)
+            env["WINEARCH"] = wine_arch
+            env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d"
+            cmd = [wineboot, "-u"]
+            if sandbox_cfg is not None and sandbox_cfg.is_enabled:
+                sandbox_home = prefix_path / "sandbox_home"
+                sandbox_home.mkdir(parents=True, exist_ok=True)
+                if capabilities.bwrap:
+                    from dataclasses import replace as _dc_replace
+
+                    helper_cfg = _dc_replace(
+                        sandbox_cfg,
+                        allow_network=False,
+                        disable_z_drive=False,
+                        shared_user_dirs=[],
+                        shared_paths=[],
+                    )
+                    bwrap_args = build_bwrap_args(
+                        bwrap_bin=capabilities.bwrap,
+                        config=helper_cfg,
+                        prefix_path=prefix_path,
+                        target_path=prefix_path,
+                        sandbox_home=sandbox_home,
+                        cwd=prefix_path,
+                        die_with_parent=True,
+                        env=env,
+                    )
+                    cmd = bwrap_args + cmd
+                elif is_strict_sandbox(sandbox_cfg):
+                    raise SandboxEnforcementError(t("sandbox.error_bwrap_missing"))
+                else:
+                    env["HOME"] = str(sandbox_home)
+            subprocess.run(cmd, env=env, check=False, capture_output=True)
 
     return overrides
 

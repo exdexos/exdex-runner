@@ -41,7 +41,7 @@ from exdex_runner.paths import ExdexPaths
 from exdex_runner.profiles import apply_profile
 from exdex_runner.registry import AppRegistry, make_app_id
 from exdex_runner.runner import build_launch_spec, launch_app, launch_ephemeral
-from exdex_runner.sandbox import apply_sandbox_profile
+from exdex_runner.sandbox import SandboxEnforcementError, apply_sandbox_profile
 
 
 def _ensure_qapp() -> Any:
@@ -285,7 +285,9 @@ def _handle_post_install_deps(
     static_deps = scan_binary_dependencies(Path(entry.source_path), arch=arch)
     if not static_deps:
         return entry
-    resolved = resolve_dependency_statuses(static_deps, entry, effective_runner)
+    resolved = resolve_dependency_statuses(
+        static_deps, entry, effective_runner, state_dir=paths.app_state_dir(entry.id)
+    )
     safe_missing = [d for d in resolved if d.status == "missing" and d.tier == "safe"]
     any_missing = [d for d in resolved if d.status == "missing"]
 
@@ -368,6 +370,7 @@ def execute_prompt_decision(
                         scan_binary_dependencies(Path(entry.source_path), arch=arch),
                         entry,
                         effective_runner,
+                        state_dir=paths.app_state_dir(entry.id),
                     )
                     safe_missing = [d for d in detected if d.status == "missing" and d.tier == "safe"]
                     if safe_missing:
@@ -441,7 +444,9 @@ def _run_deps_scan(
             else []
         )
         log_deps = analyze_app_log(paths.logs_dir / f"{entry.id}.log")
-        resolved = merge_and_resolve_dependencies(static_deps, log_deps, entry, effective_runner)
+        resolved = merge_and_resolve_dependencies(
+            static_deps, log_deps, entry, effective_runner, state_dir=paths.app_state_dir(entry.id)
+        )
         print(
             json.dumps(
                 {
@@ -517,7 +522,9 @@ def _run_install_deps(
             else []
         )
         log_deps = analyze_app_log(paths.logs_dir / f"{entry.id}.log")
-        resolved = merge_and_resolve_dependencies(static_deps, log_deps, entry, effective_runner)
+        resolved = merge_and_resolve_dependencies(
+            static_deps, log_deps, entry, effective_runner, state_dir=paths.app_state_dir(entry.id)
+        )
         to_install = [d for d in resolved if d.status == "missing" and d.tier == "safe"]
 
     if not to_install:
@@ -655,10 +662,14 @@ def main_run(argv: list[str] | None = None) -> int:
         target = Path(args.exe) if args.exe else Path(entry.source_path)
         if extra_passthrough:
             entry = replace(entry, extra_args=[*entry.extra_args, *extra_passthrough])
-        resolved = _resolve_proton_if_needed(entry, target, capabilities, interactive=True)
-        if resolved is None:
-            return 0
-        launch_app(resolved, target, paths, capabilities, wait=False)
+        try:
+            resolved = _resolve_proton_if_needed(entry, target, capabilities, interactive=True)
+            if resolved is None:
+                return 0
+            launch_app(resolved, target, paths, capabilities, wait=False)
+        except SandboxEnforcementError as exc:
+            print(f"exdex-run: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     if not args.file:
@@ -684,24 +695,32 @@ def main_run(argv: list[str] | None = None) -> int:
             target_prefix_app_id=args.target_prefix,
             add_to_menu=True,
         )
-        execute_install_flow(
-            file_path=file_path,
-            decision=decision,
-            inspection=inspection,
-            paths=paths,
-            registry=registry,
-            capabilities=capabilities,
-            interactive=False,
-        )
+        try:
+            execute_install_flow(
+                file_path=file_path,
+                decision=decision,
+                inspection=inspection,
+                paths=paths,
+                registry=registry,
+                capabilities=capabilities,
+                interactive=False,
+            )
+        except SandboxEnforcementError as exc:
+            print(f"exdex-run: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     # Fast-launch if this exact executable is already registered
     existing = registry.find_by_exe(file_path)
     if existing is not None:
-        resolved = _resolve_proton_if_needed(existing, file_path, capabilities, interactive=True)
-        if resolved is None:
-            return 0
-        launch_app(resolved, file_path, paths, capabilities, wait=False)
+        try:
+            resolved = _resolve_proton_if_needed(existing, file_path, capabilities, interactive=True)
+            if resolved is None:
+                return 0
+            launch_app(resolved, file_path, paths, capabilities, wait=False)
+        except SandboxEnforcementError as exc:
+            print(f"exdex-run: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     # Auto-install mode for detected installers
@@ -714,15 +733,19 @@ def main_run(argv: list[str] | None = None) -> int:
             sandbox_enabled=settings.default_sandbox_enabled,
             sandbox_profile=settings.default_sandbox_profile,
         )
-        execute_install_flow(
-            file_path=file_path,
-            decision=decision,
-            inspection=inspection,
-            paths=paths,
-            registry=registry,
-            capabilities=capabilities,
-            interactive=False,
-        )
+        try:
+            execute_install_flow(
+                file_path=file_path,
+                decision=decision,
+                inspection=inspection,
+                paths=paths,
+                registry=registry,
+                capabilities=capabilities,
+                interactive=False,
+            )
+        except SandboxEnforcementError as exc:
+            print(f"exdex-run: {exc}", file=sys.stderr)
+            return 1
         return 0
 
     # Interactive Smart Prompt
@@ -741,15 +764,19 @@ def main_run(argv: list[str] | None = None) -> int:
     if dlg.exec() != QDialog.DialogCode.Accepted:
         return 0
 
-    return execute_prompt_decision(
-        file_path=file_path,
-        decision=dlg.decision(),
-        inspection=inspection,
-        paths=paths,
-        registry=registry,
-        capabilities=capabilities,
-        interactive=True,
-    )
+    try:
+        return execute_prompt_decision(
+            file_path=file_path,
+            decision=dlg.decision(),
+            inspection=inspection,
+            paths=paths,
+            registry=registry,
+            capabilities=capabilities,
+            interactive=True,
+        )
+    except SandboxEnforcementError as exc:
+        print(f"exdex-run: {exc}", file=sys.stderr)
+        return 1
 
 
 def main_manager(argv: list[str] | None = None) -> int:
