@@ -585,7 +585,7 @@ def test_cachyos_game_performance_settings_and_manager_status(qapp, tmp_path: Pa
     win_plain.close()
 
 
-def test_bottles_style_dependencies_dialog_catalog_search_select_all_and_single_install(qapp, tmp_path: Path):
+def test_exdex_dependencies_dialog_catalog_search_select_all_and_single_install(qapp, tmp_path: Path):
     from exdex_runner.deps import DEPENDENCY_CATALOG, DetectedDependency
     from exdex_runner.gui.deps_dialog import DependenciesDialog
     from exdex_runner.i18n import set_language
@@ -599,10 +599,10 @@ def test_bottles_style_dependencies_dialog_catalog_search_select_all_and_single_
     )
     reg = AppRegistry(paths)
     entry = AppEntry(
-        id="g-bottles",
-        name="BottlesDemo",
+        id="g-exdex",
+        name="ExdexDemo",
         source_path="/tmp/g.exe",
-        prefix_path=str(paths.prefixes_dir / "g-bottles"),
+        prefix_path=str(paths.prefixes_dir / "g-exdex"),
         installed_deps=["allfonts"],
     )
     caps = SystemCapabilities(
@@ -613,21 +613,23 @@ def test_bottles_style_dependencies_dialog_catalog_search_select_all_and_single_
 
     set_language("tr")
     try:
-        # Even with empty detected_deps, the full Bottles-style catalog is rendered
+        # Even with empty detected_deps, the full ExdexOS catalog is rendered with native buttons
         dlg = DependenciesDialog(entry, [], paths, reg, caps, GlobalSettings(language="tr"))
-        assert dlg.header_label.text() == "Bağımlılıklar"
-        assert "uyumluluğunu artıran" in dlg.intro_label.text()
-        assert "üçüncü şahıslar" in dlg.license_label.text()
+        assert dlg.header_label.text() == "Çalışma Zamanı ve Bağımlılık Yöneticisi"
+        assert "ExdexDemo" in dlg.intro_label.text()
+        assert "ExdexOS" in dlg.intro_label.text()
+        assert "winetricks" in dlg.license_label.text()
+        assert "#3584e4" not in dlg.styleSheet()
+        assert dlg.filter_bar.isHidden() is False
         assert len(dlg.visible_row_ids()) == len(DEPENDENCY_CATALOG)
 
-        # Already-installed item has disabled checkbox
+        # Already-installed item has disabled checkbox and native Installed button
         allfonts_row = next(r for r in dlg._rows if r.dep.spec_id == "allfonts")
         assert allfonts_row.is_installed is True
         assert allfonts_row.checkbox.isEnabled() is False
+        assert allfonts_row.install_btn.text() == "Kurulu"
 
-        # Search filtering narrows visible rows
-        dlg.search_toggle_btn.setChecked(True)
-        assert dlg.filter_bar.isHidden() is False
+        # Search filtering narrows visible rows immediately
         dlg.search_edit.setText("consolas")
         assert dlg.visible_row_ids() == ["consolas"]
 
@@ -736,3 +738,63 @@ def test_bottles_profile_deps_controls_in_preferences_prompt_and_deps_dialog(qap
     dlg.install_profile_defaults_action.trigger()
     assert started == [["d3dx9", "msls31", "arial", "times", "courier", "d3dcompiler_43", "d3dcompiler_47"]]
     dlg.close()
+
+
+def test_single_instance_guard_focuses_existing_window_and_recovers_stale_socket(qapp, monkeypatch, tmp_path: Path):
+    import os
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QWidget
+
+    from exdex_runner.cli import main_manager
+    from exdex_runner.gui.single_instance import (
+        SingleInstanceGuard,
+        focus_window,
+        make_instance_server_name,
+    )
+
+    cfg_dir = tmp_path / "cfg" / "exdex"
+    cfg_dir.mkdir(parents=True)
+    server_name = make_instance_server_name("exdex-manager", cfg_dir)
+    assert len(server_name) < 64
+
+    win = QWidget()
+    win.showMinimized()
+    qapp.processEvents()
+    assert win.isMinimized() is True
+
+    received_tokens: list[str] = []
+    primary = SingleInstanceGuard(server_name)
+    assert primary.try_acquire() is True
+    primary.activated.connect(lambda tok: (received_tokens.append(tok), focus_window(win, tok)))
+
+    try:
+        # Second instance fails to acquire and notifies primary with its Wayland token
+        secondary = SingleInstanceGuard(server_name)
+        assert secondary.try_acquire(activation_token="wayland-tok-42") is False
+        for _ in range(10):
+            qapp.processEvents()
+            if received_tokens:
+                break
+        assert received_tokens == ["wayland-tok-42"]
+        assert os.environ.get("XDG_ACTIVATION_TOKEN") == "wayland-tok-42"
+        assert win.isMinimized() is False
+
+        # main_manager() exits 0 immediately without opening a second ManagerWindow
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+        created_windows: list[object] = []
+        monkeypatch.setattr(
+            "exdex_runner.gui.manager_window.ManagerWindow",
+            lambda *a, **kw: created_windows.append(a),
+        )
+        assert main_manager() == 0
+        assert created_windows == []
+    finally:
+        primary.release()
+        win.close()
+
+    # After release, a new primary acquires cleanly
+    restarted = SingleInstanceGuard(server_name)
+    assert restarted.try_acquire() is True
+    restarted.release()

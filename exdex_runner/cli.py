@@ -246,13 +246,15 @@ def execute_install_flow(
             entry.icon_path = str(saved_icon)
 
     before = snapshot_prefix_lnks(prefix_path)
+    before_exes = set(find_fallback_executables(prefix_path))
     rc = launch_app(entry, file_path, paths, capabilities, wait=True, is_msi=is_msi)
 
     created_pairs: list[tuple[Path, Path]] = []
     if decision.add_to_menu:
         created_pairs = sync_prefix_shortcuts_with_targets(entry, paths, before_lnks=before)
 
-    fallback_exes = find_fallback_executables(prefix_path)
+    all_fallback_exes = find_fallback_executables(prefix_path, app_name=entry.name)
+    fallback_exes = [p for p in all_fallback_exes if p not in before_exes] or all_fallback_exes
 
     # Prefer the resolved .lnk target over alphabetical fallback
     if created_pairs:
@@ -824,13 +826,26 @@ def main_run(argv: list[str] | None = None) -> int:
 def main_manager(argv: list[str] | None = None) -> int:
     """Entrypoint for the ``exdex-manager`` GUI application."""
     from exdex_runner.gui.manager_window import ManagerWindow
+    from exdex_runner.gui.single_instance import (
+        SingleInstanceGuard,
+        focus_window,
+        make_instance_server_name,
+    )
 
     app = _ensure_qapp()
     paths = ExdexPaths.from_env()
     paths.ensure_dirs()
+
+    server_name = make_instance_server_name("exdex-manager", paths.config_dir)
+    guard = SingleInstanceGuard(server_name, parent=app)
+    if not guard.try_acquire():
+        return 0
+
     registry = AppRegistry(paths)
     set_language(registry.load_settings().language)
     capabilities = detect_capabilities()
     window = ManagerWindow(paths, registry, capabilities)
+    guard.activated.connect(lambda token: focus_window(window, token))
+    app.aboutToQuit.connect(guard.release)
     window.show()
     return int(app.exec())

@@ -20,6 +20,24 @@ _NOISE_NAME_RE = re.compile(
     r"(uninstall|unins\d*|readme|read me|help|manual|license|licence|website|homepage|changelog|release notes)",
     re.IGNORECASE,
 )
+_WINE_BUILTIN_PROGRAM_DIRS: frozenset[str] = frozenset(
+    {
+        "internet explorer",
+        "windows media player",
+        "windows nt",
+        "windows mail",
+        "windows defender",
+        "windows photo viewer",
+        "common files",
+    }
+)
+_WINE_BUILTIN_EXES: frozenset[str] = frozenset(
+    {
+        "iexplore.exe",
+        "wmplayer.exe",
+        "wordpad.exe",
+    }
+)
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -334,7 +352,7 @@ def sync_prefix_shortcuts(
     return [desktop for desktop, _exe in pairs]
 
 
-def find_fallback_executables(prefix_path: Path) -> list[Path]:
+def find_fallback_executables(prefix_path: Path, app_name: str = "") -> list[Path]:
     """Scan ``Program Files`` dirs inside *prefix_path* for candidate main executables."""
     drive_c = prefix_path / "drive_c"
     if drive_c.is_symlink():
@@ -347,9 +365,38 @@ def find_fallback_executables(prefix_path: Path) -> list[Path]:
         for exe in sorted(root.rglob("*.exe")):
             if not exe.is_file() or not is_safe_prefix_subpath(exe, prefix_path):
                 continue
+            if exe.name.lower() in _WINE_BUILTIN_EXES:
+                continue
+            try:
+                rel_parts = exe.relative_to(root).parts
+            except ValueError:
+                continue
+            if rel_parts and rel_parts[0].lower() in _WINE_BUILTIN_PROGRAM_DIRS:
+                continue
             if _NOISE_NAME_RE.search(exe.stem):
                 continue
             candidates.append(exe)
+
+    if app_name and candidates:
+        app_slug = _slugify(app_name)
+
+        def _rank(exe: Path) -> tuple[int, int, str]:
+            stem_slug = _slugify(exe.stem)
+            parent_slug = _slugify(exe.parent.name)
+            if stem_slug == app_slug:
+                match_tier = 0
+            elif app_slug in stem_slug or stem_slug in app_slug or app_slug in parent_slug:
+                match_tier = 1
+            else:
+                match_tier = 2
+            try:
+                depth = len(exe.relative_to(drive_c).parts)
+            except ValueError:
+                depth = 99
+            return (match_tier, depth, str(exe).lower())
+
+        candidates.sort(key=_rank)
+
     return candidates
 
 

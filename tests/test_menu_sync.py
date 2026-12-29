@@ -249,3 +249,27 @@ def test_windows_to_prefix_path_rejects_traversal_and_symlink_escapes(tmp_path: 
     assert windows_to_prefix_path(r"C:\..\outside.exe", prefix) is None
     # Symlink escaping prefix_path must be rejected
     assert windows_to_prefix_path(r"C:\escape.exe", prefix) is None
+
+
+def test_fallback_exe_skips_wine_builtins_and_ranks_by_app_name(tmp_path: Path):
+    prefix = tmp_path / "pfx"
+    for rel in (
+        "drive_c/Program Files/Internet Explorer/iexplore.exe",
+        "drive_c/Program Files/Windows Media Player/wmplayer.exe",
+        "drive_c/Program Files/Windows NT/Accessories/wordpad.exe",
+        "drive_c/Program Files (x86)/Internet Explorer/iexplore.exe",
+        "drive_c/Program Files/qBittorrent/uninst.exe",
+        "drive_c/Program Files/qBittorrent/helper.exe",
+        "drive_c/Program Files/qBittorrent/qbittorrent.exe",
+    ):
+        p = prefix / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"MZ")
+
+    found = find_fallback_executables(prefix, app_name="qBittorrent")
+    names = [p.name for p in found]
+    assert "iexplore.exe" not in names
+    assert "wmplayer.exe" not in names
+    assert "wordpad.exe" not in names
+    assert "uninst.exe" not in names
+    assert names[0] == "qbittorrent.exe"

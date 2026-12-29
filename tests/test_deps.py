@@ -582,3 +582,54 @@ def test_bottles_profile_defaults_satisfaction_prerequisites_and_exit_codes(monk
     # Missing winetricks -> skipped cleanly
     provision_profile_dependencies(entry, paths, SystemCapabilities(wine="/usr/bin/wine"), installer_fn=fake_installer)
     assert captured == []
+
+
+def test_winetricks_temporarily_restores_z_drive_when_sandbox_disables_z(monkeypatch, tmp_path: Path):
+    from exdex_runner.sandbox import apply_sandbox_profile
+
+    paths = _paths(tmp_path)
+    pfx = paths.prefixes_dir / "z-test"
+    (pfx / "drive_c" / "windows" / "system32").mkdir(parents=True)
+    dosdevices = pfx / "dosdevices"
+    dosdevices.mkdir(parents=True)
+    (dosdevices / "c:").symlink_to("../drive_c")
+    z_link = dosdevices / "z:"
+    assert not z_link.exists()
+
+    z_existed_during_run: list[bool] = []
+
+    def fake_run_ok(cmd, **kw):
+        if "/usr/bin/winetricks" in cmd:
+            z_existed_during_run.append(z_link.is_symlink())
+        return SimpleNamespace(returncode=0, stdout="OK\n")
+
+    monkeypatch.setattr("exdex_runner.deps.subprocess.run", fake_run_ok)
+
+    entry = AppEntry(
+        id="z-test",
+        name="ZTest",
+        source_path=str(pfx / "drive_c" / "app.exe"),
+        prefix_path=str(pfx),
+        sandbox_config=apply_sandbox_profile("standard").to_dict(),
+    )
+    caps = SystemCapabilities(wine="/usr/bin/wine", bwrap="/usr/bin/bwrap", winetricks="/usr/bin/winetricks")
+    dep = DetectedDependency("vcrun2022", "VC++", "vcrun2022", "safe", "vcredist", "catalog", "VC++")
+
+    res = install_dependency(dep, entry, paths, caps, prefer_bundled=False)
+    assert res.success is True
+    assert z_existed_during_run == [True]
+    assert not z_link.exists() and not z_link.is_symlink()
+
+    # Even if winetricks fails with non-zero exit code, z: is still cleaned up afterward
+    z_existed_during_run.clear()
+
+    def fake_run_fail(cmd, **kw):
+        if "/usr/bin/winetricks" in cmd:
+            z_existed_during_run.append(z_link.is_symlink())
+        return SimpleNamespace(returncode=1, stdout="ERR\n")
+
+    monkeypatch.setattr("exdex_runner.deps.subprocess.run", fake_run_fail)
+    res_fail = install_dependency(dep, entry, paths, caps, prefer_bundled=False)
+    assert res_fail.success is False
+    assert z_existed_during_run == [True]
+    assert not z_link.exists() and not z_link.is_symlink()

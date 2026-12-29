@@ -659,6 +659,8 @@ def _manager_desktop_content(exec_bin: str = "exdex-manager") -> str:
         f"Exec={_quote_desktop_bin(exec_bin)}\n"
         "Icon=applications-games\n"
         "Terminal=false\n"
+        "StartupNotify=true\n"
+        "SingleMainWindow=true\n"
         "Categories=Utility;\n"
     )
 

@@ -1648,15 +1648,25 @@ def install_dependency(
             if log_callback:
                 log_callback(header)
 
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                check=False,
-            )
+            # winetricks executes downloaded installers from $W_CACHE outside drive_c, which
+            # requires dosdevices/z: inside the bwrap jail. Temporarily restore z: and re-remove
+            # it immediately afterward so disable_z_drive remains enforced for app launches.
+            restore_z_disabled = sandbox_cfg.is_enabled and sandbox_cfg.disable_z_drive
+            if restore_z_disabled:
+                configure_z_drive(prefix_path, False)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                )
+            finally:
+                if restore_z_disabled:
+                    configure_z_drive(prefix_path, True)
             if proc.stdout:
                 log_handle.write(proc.stdout)
                 log_handle.flush()

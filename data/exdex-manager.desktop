@@ -7,4 +7,6 @@ Comment[tr]=Windows uygulamalarını, oyunları, Wine ayarlarını ve performans
 Exec=/usr/bin/exdex-manager
 Icon=applications-games
 Terminal=false
+StartupNotify=true
+SingleMainWindow=true
 Categories=Utility;
